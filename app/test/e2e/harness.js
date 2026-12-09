@@ -96,8 +96,10 @@ const FAKE_GIS = `(() => {
 const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, PATCH',
-  'access-control-allow-headers': 'Authorization, Content-Type, X-Goog-Drive-Resource-Keys',
+  'access-control-allow-methods': 'GET, POST, PATCH, PUT',
+  'access-control-allow-headers': 'Authorization, Content-Type, X-Goog-Drive-Resource-Keys, X-Upload-Content-Type, X-Upload-Content-Length',
+  // Google exposes the resumable session address the same way.
+  'access-control-expose-headers': 'Location',
 };
 
 /** An in-memory Google Drive API v3 with just the calls Plainsight makes. */
@@ -108,10 +110,12 @@ export class FakeDrive {
     this.revoked = new Set();
     this.failNext = null;
     this.created = 0;
+    this.sessions = new Map();
   }
 
-  add({ id, name, mimeType = 'text/plain', bytes, canEdit = true, parents = ['root'] }) {
-    const file = { id, name, mimeType, bytes: Buffer.from(bytes), canEdit, parents, rev: 1 };
+  /** `size`: report this size instead of the real one (to test limits without the bytes). */
+  add({ id, name, mimeType = 'text/plain', bytes, canEdit = true, parents = ['root'], size }) {
+    const file = { id, name, mimeType, bytes: Buffer.from(bytes), canEdit, parents, rev: 1, size };
     this.files.set(id, file);
     return file;
   }
@@ -128,7 +132,7 @@ export class FakeDrive {
       id: f.id,
       name: f.name,
       mimeType: f.mimeType,
-      size: String(f.bytes.length),
+      size: String(f.size ?? f.bytes.length),
       md5Checksum: md5(f.bytes),
       headRevisionId: `rev${f.rev}`,
       modifiedTime: new Date().toISOString(),
@@ -137,8 +141,10 @@ export class FakeDrive {
     };
   }
 
+  /** Content uploads of a file: simple ones, and the data part of resumable ones. */
   uploads(id) {
-    return this.calls.filter((c) => c.method === 'PATCH' && c.path === `/upload/drive/v3/files/${id}`);
+    return this.calls.filter((c) => c.path === `/upload/drive/v3/files/${id}`
+      && ((c.method === 'PATCH' && c.query.uploadType === 'media') || c.method === 'PUT'));
   }
 
   async handle(route) {
@@ -174,13 +180,36 @@ export class FakeDrive {
       }
     }
     m = /^\/upload\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
-    if (m && method === 'PATCH') {
+    if (m && (method === 'PATCH' || method === 'PUT')) {
       const f = this.files.get(m[1]);
       if (!f) return json(404, { error: { code: 404, message: 'File not found.', errors: [{ reason: 'notFound' }] } });
       if (!f.canEdit) return json(403, { error: { code: 403, message: 'The user does not have sufficient permissions for this file.', errors: [{ reason: 'insufficientFilePermissions' }] } });
-      f.bytes = req.postDataBuffer() || Buffer.alloc(0);
-      f.rev++;
-      return json(200, this.meta(f));
+      const type = url.searchParams.get('uploadType');
+      if (method === 'PATCH' && type === 'media') {
+        const body = req.postDataBuffer() || Buffer.alloc(0);
+        // Drive documents simple uploads for up to 5 MB; hold the app to that.
+        if (body.length > 5 * 1024 * 1024) return json(413, { error: { code: 413, message: 'FakeDrive: simple upload over 5 MB' } });
+        f.bytes = body;
+        f.rev++;
+        return json(200, this.meta(f));
+      }
+      if (method === 'PATCH' && type === 'resumable') {
+        const headers = req.headers();
+        const uploadId = `up${this.sessions.size + 1}`;
+        this.sessions.set(uploadId, { id: f.id, length: Number(headers['x-upload-content-length']), type: headers['x-upload-content-type'] });
+        const location = `${url.origin}${url.pathname}?${url.searchParams}&upload_id=${uploadId}`;
+        return route.fulfill({ status: 200, headers: { ...CORS, location, 'content-length': '0' }, body: '' });
+      }
+      if (method === 'PUT' && type === 'resumable') {
+        const session = this.sessions.get(url.searchParams.get('upload_id'));
+        const body = req.postDataBuffer() || Buffer.alloc(0);
+        if (!session || session.id !== f.id || session.length !== body.length) {
+          return json(400, { error: { code: 400, message: 'FakeDrive: bad resumable session or length' } });
+        }
+        f.bytes = body;
+        f.rev++;
+        return json(200, this.meta(f));
+      }
     }
     if (url.pathname === '/upload/drive/v3/files' && method === 'POST') {
       const body = req.postData();

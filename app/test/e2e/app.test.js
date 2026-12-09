@@ -19,6 +19,7 @@ after(async () => {
 });
 
 const T = { timeout: 60000 };
+const AUTOSAVE_WAIT = 3500; // longer than the 2.5 s autosave delay
 const USER = '104857600000000000001';
 
 function legacy(text, encoding) {
@@ -320,6 +321,68 @@ test('refuses to show inside a frame on another site', T, async () => {
   await page.waitForTimeout(500);
   const visibility = await page.frames()[1].evaluate(() => getComputedStyle(document.body).visibility);
   assert.equal(visibility, 'hidden');
+  await context.close();
+});
+
+function bigText(bytes) {
+  const line = 'Large file line with some ordinary text in it, 0123456789.\n';
+  return line.repeat(Math.ceil(bytes / line.length));
+}
+
+test('a 6 MB file autosaves through a resumable upload', T, async () => {
+  const id = 'fileSixMBAAAAAA1';
+  const text = bigText(6 * 1024 * 1024);
+  const { context, drive } = await fresh([{ id, name: 'six.txt', bytes: text }]);
+  const page = await openPage(context, origin, drive, { state: openState(id) });
+  await signIn(page);
+  await page.locator('#status[data-kind="saved"]').waitFor();
+  await typeAtEnd(page, 'END');
+  await until(() => drive.files.get(id).bytes.length === Buffer.byteLength(text) + 3, 'resumable autosave', 20000);
+  assert.equal(drive.files.get(id).bytes.subarray(-4).toString(), '\nEND');
+  const kinds = drive.calls.filter((c) => c.path === `/upload/drive/v3/files/${id}`).map((c) => `${c.method} ${c.query.uploadType}`);
+  assert.deepEqual(kinds, ['PATCH resumable', 'PUT resumable']);
+  await page.locator('#status[data-kind="saved"]').waitFor();
+  clean(page);
+  await context.close();
+});
+
+test('a large file opens view-only and is saved only by hand', T, async () => {
+  const id = 'fileLargeAAAAAA1';
+  const text = bigText(21 * 1024 * 1024);
+  const { context, drive } = await fresh([{ id, name: 'Timeline.json', mimeType: 'application/json', bytes: text }]);
+  const page = await openPage(context, origin, drive, { state: openState(id) });
+  await signIn(page);
+  await page.getByText('opened view-only').waitFor();
+  assert.equal(await page.locator('#status').textContent(), 'View only');
+  assert.equal(await page.locator('.cm-content').getAttribute('contenteditable'), 'false');
+
+  await page.getByRole('button', { name: 'Edit anyway' }).click();
+  await page.getByText('saved only when you press Save').waitFor();
+  await page.locator('#menu-btn').click();
+  assert.equal(await page.locator('#autosave').isChecked(), false);
+  assert.equal(await page.locator('#autosave').isDisabled(), true);
+  await page.locator('#menu-btn').click();
+
+  await typeAtEnd(page, 'X');
+  await page.waitForTimeout(AUTOSAVE_WAIT);
+  assert.equal(drive.uploads(id).length, 0, 'no autosave for large files');
+  assert.equal(await page.locator('#status').textContent(), 'Unsaved changes');
+  await page.locator('#save').click();
+  await until(() => drive.files.get(id).bytes.length === Buffer.byteLength(text) + 1, 'manual save', 30000);
+  await page.locator('#status[data-kind="saved"]').waitFor();
+  clean(page);
+  await context.close();
+});
+
+test('files over the device limit are refused before downloading', T, async () => {
+  const id = 'fileHugeAAAAAAA1';
+  const { context, drive } = await fresh([{ id, name: 'huge.json', bytes: '{}', size: 300 * 1024 * 1024 }]);
+  const page = await openPage(context, origin, drive, { state: openState(id) });
+  await page.getByRole('button', { name: 'Continue with Google' }).click();
+  await page.getByRole('heading', { name: 'File too large' }).waitFor();
+  await page.getByText('up to 250 MB').waitFor();
+  assert.equal(drive.calls.filter((c) => c.query.alt === 'media').length, 0, 'never downloaded');
+  clean(page);
   await context.close();
 });
 
