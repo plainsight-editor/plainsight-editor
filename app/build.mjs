@@ -82,6 +82,9 @@ const html = (await readFile('src/index.html', 'utf8'))
   .replace('%JS%', rel(mainJs));
 await writeFile(`${OUT}/index.html`, html);
 await copyFile('icons/icon.svg', `${OUT}/icon.svg`);
+// The privacy page is static: no scripts, its own stylesheet.
+await copyFile('src/privacy.html', `${OUT}/privacy.html`);
+await copyFile('src/privacy.css', `${OUT}/privacy.css`);
 // GitHub Pages: serve files as they are, no Jekyll processing.
 await writeFile(`${OUT}/.nojekyll`, '');
 

@@ -130,6 +130,12 @@ Known, accepted CSP reports. Each one is blocked, and nothing runs:
 
 ### Google Cloud console (project "Plainsight")
 
+The app is published (Audience: **In production**). It asks only for non-sensitive scopes, so
+Google requires no verification. The Branding page links the home page
+`https://plainsight-editor.github.io/plainsight-editor/` and the privacy policy
+`https://plainsight-editor.github.io/plainsight-editor/privacy.html` (`app/src/privacy.html`,
+a static page without scripts). Keep that page true when what the app does changes.
+
 1. **APIs & Services → Library:** enable the **Google Drive API**.
 2. **Google Auth Platform:**
    - **Branding:** app name `Plainsight`, a support email. Don't upload a logo: a logo makes Google
