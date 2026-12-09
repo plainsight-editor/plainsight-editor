@@ -15,6 +15,11 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
 - Saving: automatic 2.5 s after typing stops, when the tab goes to the background, and on
   Ctrl+S. Before each save it checks whether the file changed in Drive since it was opened
   (another device, another person), and if so asks instead of overwriting.
+- Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
+  several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
+  20 MB a file opens view-only, and **Edit anyway** unlocks it. It is then saved only with
+  Save, because every save uploads the whole file. Saves over 5 MB use Drive's resumable
+  upload (Drive documents simple uploads for up to 5 MB). Markdown preview is off for such files.
 
 ## How it works
 

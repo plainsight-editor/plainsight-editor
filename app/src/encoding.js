@@ -80,8 +80,11 @@ const NOISE = /[^\u0000-\u007fА-Яа-яЁё«»„“”‘’–—…№ ]/g
 
 const count = (s, re) => (s.match(re) || []).length;
 
-/** Best single-byte code page for bytes that are not valid UTF-8. */
-export function guessSingleByte(bytes) {
+const SAMPLE_BYTES = 1024 * 1024;
+
+/** Best single-byte code page for bytes that are not valid UTF-8 (judged on the first 1 MiB). */
+export function guessSingleByte(all) {
+  const bytes = all.subarray(0, SAMPLE_BYTES);
   // Cyrillic text is written almost entirely with high bytes (>= 0x80) that come in runs
   // (whole words). Western text has isolated high bytes (é, ü, ß inside Latin words).
   let high = 0;
@@ -122,16 +125,39 @@ export function detectEncoding(bytes) {
   }
 }
 
-export function detectEol(text) {
-  const crlf = count(text, /\r\n/g);
-  const lf = count(text, /(?<!\r)\n/g);
-  const cr = count(text, /\r(?!\n)/g);
+/** How many CRLF, LF and lone CR line endings `text` has (one pass, no allocations). */
+export function eolCounts(text) {
+  let crlf = 0;
+  let lf = 0;
+  let cr = 0;
+  if (!text.includes('\r')) {
+    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) lf++;
+    return { crlf, lf, cr };
+  }
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 13) {
+      if (text.charCodeAt(i + 1) === 10) {
+        crlf++;
+        i++;
+      } else {
+        cr++;
+      }
+    } else if (c === 10) {
+      lf++;
+    }
+  }
+  return { crlf, lf, cr };
+}
+
+export function detectEol(text, counts = eolCounts(text)) {
+  const { crlf, lf, cr } = counts;
   if (crlf > lf && crlf >= cr) return 'crlf';
   if (cr > lf && cr > crlf) return 'cr';
   return 'lf';
 }
 
-export const normalizeEol = (text) => text.replace(/\r\n?/g, '\n');
+export const normalizeEol = (text) => (text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text);
 
 export function applyEol(text, eol) {
   if (eol === 'crlf') return text.replace(/\n/g, '\r\n');
@@ -149,19 +175,21 @@ export function decodeFile(bytes, forced) {
   const bom = sniffBom(bytes);
   const hasBom = !!bom && bom.encoding === encoding;
   const body = hasBom ? bytes.subarray(bom.length) : bytes;
+  let raw;
   let lossy = false;
   try {
-    new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(body);
+    raw = new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(body);
   } catch {
     lossy = true;
+    raw = new TextDecoder(encoding, { ignoreBOM: true }).decode(body);
   }
-  const raw = new TextDecoder(encoding, { ignoreBOM: true }).decode(body);
+  const counts = eolCounts(raw);
   return {
     text: normalizeEol(raw),
     encoding,
     bom: hasBom,
-    eol: detectEol(raw),
-    mixedEol: /\r\n/.test(raw) + /(?<!\r)\n/.test(raw) + /\r(?!\n)/.test(raw) > 1,
+    eol: detectEol(raw, counts),
+    mixedEol: (counts.crlf > 0) + (counts.lf > 0) + (counts.cr > 0) > 1,
     binary: looksBinary(bytes, encoding),
     lossy,
   };

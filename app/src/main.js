@@ -2,7 +2,9 @@
 // save it back in place. Everything runs in this page; see README.md for the design.
 
 import './style.css';
-import { CLIENT_ID, APP_NAME, MAX_BYTES, AUTOSAVE_DELAY_MS, RETRY_DELAY_MS } from './config.js';
+import {
+  CLIENT_ID, APP_NAME, AUTOSAVE_DELAY_MS, RETRY_DELAY_MS, LARGE_BYTES, SIMPLE_UPLOAD_MAX, maxBytes,
+} from './config.js';
 import * as auth from './auth.js';
 import * as drive from './drive.js';
 import { decodeFile, encodeText, applyEol, ENCODINGS, encodingLabel, EncodeError } from './encoding.js';
@@ -48,6 +50,9 @@ const S = {
   known: {}, // {md5, rev} of the Drive version the editor is based on
   readOnly: false,
   forcedReadOnly: false,
+  large: false, // over LARGE_BYTES: view-only until "Edit anyway", then saved only by hand
+  largeUnlocked: false,
+  savingBytes: 0,
   isMarkdown: false,
   gen: 0, // edit counter; savedGen is its value at the last successful save
   savedGen: 0,
@@ -60,7 +65,8 @@ const S = {
   timer: 0,
 };
 const dirty = () => S.gen !== S.savedGen || S.formatDirty;
-const autosaveOn = () => prefs.get('autosave', true);
+const autosaveOn = () => prefs.get('autosave', true) && !S.large;
+const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
 
 const editor = createEditor($('#editor'), {
   onChange() {
@@ -228,8 +234,12 @@ async function openFile() {
         link ? [{ label: 'Open in Google Drive', primary: true, href: link }] : []);
       return;
     }
-    if (Number(meta.size) > MAX_BYTES) {
-      message('File too large', `"${meta.name}" is ${(Number(meta.size) / 1048576).toFixed(1)} MB. Plainsight opens files up to ${MAX_BYTES / 1048576} MB.`);
+    const limit = maxBytes();
+    if (Number(meta.size) > limit) {
+      message('File too large', [
+        `"${meta.name}" is ${mb(Number(meta.size))}. On this device Plainsight opens files up to ${limit / 1048576} MB, because the browser holds several copies of the file in memory.`,
+        limit < 250 * 1048576 ? 'On a computer the limit is 250 MB.' : null,
+      ]);
       return;
     }
     bytes = await withDrive((t) => drive.download(t, S.id, S.keys));
@@ -240,6 +250,8 @@ async function openFile() {
   S.meta = meta;
   S.bytes = bytes;
   S.known = { md5: meta.md5Checksum, rev: meta.headRevisionId };
+  S.large = bytes.length > LARGE_BYTES;
+  S.largeUnlocked = false;
   const decoded = decodeFile(bytes);
   if (decoded.binary) {
     message('This looks like a binary file', `"${meta.name}" doesn't look like text, and editing it here could damage it.`, [
@@ -257,7 +269,8 @@ function present(decoded, { forceReadOnly = false } = {}) {
   S.bom = decoded.bom;
   S.eol = decoded.eol;
   S.forcedReadOnly = forceReadOnly;
-  S.readOnly = forceReadOnly || decoded.lossy || !S.meta.capabilities?.canEdit;
+  const editable = !forceReadOnly && !decoded.lossy && !!S.meta.capabilities?.canEdit;
+  S.readOnly = !editable || (S.large && !S.largeUnlocked);
   S.gen = 0;
   S.savedGen = 0;
   S.formatDirty = false;
@@ -275,7 +288,7 @@ function present(decoded, { forceReadOnly = false } = {}) {
   syncMenu();
   refreshStatus();
 
-  for (const key of ['readonly', 'eol', 'save', 'conflict', 'more']) clearBanner(key);
+  for (const key of ['readonly', 'eol', 'save', 'conflict', 'more', 'large']) clearBanner(key);
   if (decoded.lossy) {
     setBanner('readonly', { kind: 'warn', text: `This file isn't valid ${encodingLabel(decoded.encoding)}, so it's view-only to avoid damaging it. If the text looks wrong, pick another encoding under ⋯ → Reopen as.` });
   } else if (forceReadOnly) {
@@ -283,11 +296,35 @@ function present(decoded, { forceReadOnly = false } = {}) {
   } else if (!S.meta.capabilities?.canEdit) {
     setBanner('readonly', { text: "View only: you don't have permission to edit this file." });
   }
+  if (editable && S.large) showLargeBanner();
   if (decoded.mixedEol && !S.readOnly) {
     setBanner('eol', { text: `This file mixes line endings. Saving will use ${S.eol.toUpperCase()} throughout.` });
   }
   if (S.req?.more > 0) setBanner('more', { text: `Drive sent ${S.req.more + 1} files; Plainsight opened the first one.` });
   if (!S.readOnly) editor.focus();
+}
+
+function showLargeBanner() {
+  const size = mb(S.bytes.length);
+  if (S.largeUnlocked) {
+    setBanner('large', { text: `Large file (${size}): changes are saved only when you press Save, and each save uploads the whole file.` });
+  } else {
+    setBanner('large', {
+      kind: 'warn',
+      text: `Large file (${size}): opened view-only. Search and copy work as usual.`,
+      actions: [{ label: 'Edit anyway', run: unlockLarge }],
+    });
+  }
+}
+
+function unlockLarge() {
+  S.largeUnlocked = true;
+  S.readOnly = false;
+  editor.setReadOnly(false);
+  showLargeBanner();
+  syncMenu();
+  refreshStatus();
+  editor.focus();
 }
 
 // ---------------------------------------------------------------- creating (Drive's "New" menu)
@@ -382,6 +419,7 @@ async function save({ manual = false, force = false } = {}) {
   }
 
   S.saving = true;
+  S.savingBytes = bytes.length;
   refreshStatus();
   try {
     if (!force) {
@@ -480,7 +518,7 @@ function refreshStatus() {
   let text = 'Saved';
   if (S.readOnly) [kind, text] = ['readonly', 'View only'];
   else if (S.needAuth) [kind, text] = ['error', 'Sign in to save'];
-  else if (S.saving) [kind, text] = ['saving', 'Saving…'];
+  else if (S.saving) [kind, text] = ['saving', S.savingBytes > SIMPLE_UPLOAD_MAX ? `Saving ${mb(S.savingBytes)}…` : 'Saving…'];
   else if (S.conflict) [kind, text] = ['error', 'Changed in Drive'];
   else if (S.failed) [kind, text] = ['error', 'Not saved'];
   else if (dirty()) [kind, text] = ['dirty', 'Unsaved changes'];
@@ -522,9 +560,11 @@ async function renameFile() {
 }
 
 function setMode(mode) {
-  const m = S.isMarkdown && ['edit', 'split', 'preview'].includes(mode) ? mode : 'edit';
+  // No preview for huge Markdown files: rendering 20+ MB of Markdown on every pause would stall.
+  const previewable = S.isMarkdown && !S.large;
+  const m = previewable && ['edit', 'split', 'preview'].includes(mode) ? mode : 'edit';
   $('#workspace').dataset.mode = m;
-  $('#view-mode').hidden = !S.isMarkdown;
+  $('#view-mode').hidden = !previewable;
   for (const b of document.querySelectorAll('#view-mode button')) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
   if (m !== 'edit') renderPreview();
 }
@@ -553,6 +593,8 @@ function syncMenu() {
   for (const id of ['#save-in', '#eol']) $(id).disabled = S.readOnly;
   $('#wrap').checked = prefs.get('wrap', true);
   $('#autosave').checked = autosaveOn();
+  $('#autosave').disabled = S.large;
+  $('#autosave').parentElement.title = S.large ? 'Off for large files: every save uploads the whole file.' : '';
   const link = driveLink(S.meta);
   $('#drive-link').hidden = !link;
   if (link) $('#drive-link').href = link;

@@ -1,6 +1,8 @@
 // The few Google Drive API v3 calls Plainsight makes, with plain fetch (no Google client
 // library). Every request carries the user's access token and goes to googleapis.com only.
 
+import { SIMPLE_UPLOAD_MAX } from './config.js';
+
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 
@@ -15,6 +17,7 @@ export class DriveError extends Error {
 
   /** Worth retrying later: no connection, rate limit or a Google-side error. */
   get transient() {
+    if (this.reason === 'noUploadUrl') return false;
     return this.status === 0 || this.status === 429 || this.status >= 500
       || (this.status === 403 && /rateLimit/i.test(this.reason));
   }
@@ -26,7 +29,7 @@ function keyHeader(keys) {
   return parts.length ? { 'X-Goog-Drive-Resource-Keys': parts.join(',') } : {};
 }
 
-async function call(url, { token, method = 'GET', headers = {}, body, keys, as = 'json' }) {
+async function send(url, { token, method = 'GET', headers = {}, body, keys }) {
   let res;
   try {
     res = await fetch(url, {
@@ -52,6 +55,11 @@ async function call(url, { token, method = 'GET', headers = {}, body, keys, as =
     }
     throw new DriveError(message, res.status, reason);
   }
+  return res;
+}
+
+async function call(url, { as = 'json', ...options }) {
+  const res = await send(url, options);
   if (as === 'bytes') return new Uint8Array(await res.arrayBuffer());
   return res.json();
 }
@@ -66,15 +74,39 @@ export function download(token, id, keys) {
   return call(fileUrl(API, id, { alt: 'media' }), { token, keys, as: 'bytes' });
 }
 
-/** Replace the file's content in place (a new revision of the same file). */
-export function upload(token, id, bytes, mimeType, keys) {
-  return call(fileUrl(UPLOAD, id, { uploadType: 'media', fields: META_FIELDS }), {
+/**
+ * Replace the file's content in place (a new revision of the same file). Up to 5 MB in one
+ * simple request; above that Drive wants a resumable upload: one request opens an upload
+ * session, a second sends the bytes to the session's address.
+ */
+export async function upload(token, id, bytes, mimeType, keys) {
+  const type = mimeType || 'text/plain';
+  if (bytes.length <= SIMPLE_UPLOAD_MAX) {
+    return call(fileUrl(UPLOAD, id, { uploadType: 'media', fields: META_FIELDS }), {
+      token,
+      keys,
+      method: 'PATCH',
+      headers: { 'Content-Type': type },
+      body: bytes,
+    });
+  }
+  const start = await send(fileUrl(UPLOAD, id, { uploadType: 'resumable', fields: META_FIELDS }), {
     token,
     keys,
     method: 'PATCH',
-    headers: { 'Content-Type': mimeType || 'text/plain' },
-    body: bytes,
+    headers: {
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': type,
+      'X-Upload-Content-Length': String(bytes.length),
+    },
+    body: '{}',
   });
+  const session = start.headers.get('Location') || '';
+  // Only ever send the file to Google's own upload endpoint.
+  if (!session.startsWith(`${UPLOAD}/files/`)) {
+    throw new DriveError("Google Drive didn't return an upload address for this large file.", 0, 'noUploadUrl');
+  }
+  return call(session, { token, keys, method: 'PUT', headers: { 'Content-Type': type }, body: bytes });
 }
 
 export function rename(token, id, name, keys) {
