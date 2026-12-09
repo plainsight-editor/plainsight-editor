@@ -1,0 +1,217 @@
+// End-to-end harness: builds Plainsight into dist-test/, serves it the way GitHub Pages
+// does (plain static files, no extra headers, so only the page's own CSP protects it),
+// and replaces Google with fakes inside the browser:
+//   - https://accounts.google.com/gsi/client -> a fake Google Identity Services script
+//   - https://www.googleapis.com/**          -> FakeDrive, an in-memory Drive API
+// The CSP is NOT bypassed: every test runs under the real policy, and the tests fail on
+// any CSP violation they did not expect.
+
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { chromium } from 'playwright';
+
+const APP = path.resolve(import.meta.dirname, '../..');
+const OUT = path.join(APP, 'dist-test');
+export const CLIENT_ID = '1234567890-testclient.apps.googleusercontent.com';
+// GitHub Pages serves the project site under the repo name; the tests do the same.
+export const BASE = '/plainsight-editor/';
+
+export function build() {
+  execFileSync(process.execPath, ['build.mjs'], {
+    cwd: APP,
+    env: { ...process.env, PLAINSIGHT_CLIENT_ID: CLIENT_ID, PLAINSIGHT_OUTDIR: 'dist-test' },
+    stdio: 'inherit',
+  });
+}
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8' };
+
+/** Static file server like GitHub Pages (site under BASE); `/__frame` frames the app. */
+export function serve() {
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/__frame') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><iframe id="f" src="${url.searchParams.get('src')}" width="800" height="600"></iframe>`);
+      return;
+    }
+    if (!url.pathname.startsWith(BASE)) {
+      res.writeHead(404).end('not found');
+      return;
+    }
+    const sub = decodeURIComponent(url.pathname.slice(BASE.length - 1));
+    const file = path.join(OUT, path.normalize(sub === '/' ? '/index.html' : sub));
+    if (!file.startsWith(OUT + path.sep) || !existsSync(file)) {
+      res.writeHead(404).end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    res.end(await readFile(file));
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, origin: `http://127.0.0.1:${server.address().port}` })));
+}
+
+/** The browser: CHROMIUM_PATH, else Playwright's own, else a cached or system Chromium. */
+export async function launch() {
+  if (process.env.CHROMIUM_PATH) return chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  try {
+    return await chromium.launch();
+  } catch (e) {
+    const cache = path.join(homedir(), '.cache/ms-playwright');
+    const dirs = existsSync(cache) ? readdirSync(cache).filter((d) => d.startsWith('chromium_headless_shell-')).sort().reverse() : [];
+    for (const dir of dirs) {
+      const sub = readdirSync(path.join(cache, dir)).find((d) => d.startsWith('chrome-headless-shell'));
+      const bin = sub && path.join(cache, dir, sub, 'chrome-headless-shell');
+      if (bin && existsSync(bin)) return chromium.launch({ executablePath: bin });
+    }
+    if (existsSync('/usr/bin/chromium')) return chromium.launch({ executablePath: '/usr/bin/chromium' });
+    throw e;
+  }
+}
+
+const FAKE_GIS = `(() => {
+  const granted = (resp, ...scopes) => scopes.every((s) => String(resp.scope || '').split(' ').includes(s));
+  window.google = { accounts: { oauth2: {
+    hasGrantedAllScopes: granted,
+    initTokenClient(cfg) {
+      return { requestAccessToken(override) {
+        (window.__gis = window.__gis || []).push({ hint: cfg.login_hint, prompt: cfg.prompt, scope: cfg.scope });
+        const mode = window.__gisMode || 'grant';
+        setTimeout(() => {
+          if (mode === 'closed') { cfg.error_callback && cfg.error_callback({ type: 'popup_closed' }); return; }
+          window.__gisCount = (window.__gisCount || 0) + 1;
+          const scope = mode === 'nofile' ? 'https://www.googleapis.com/auth/drive.install' : cfg.scope;
+          cfg.callback({ access_token: 'tok-' + Date.now() + '-' + window.__gisCount, expires_in: 3599, scope, token_type: 'Bearer' });
+        }, 20);
+      } };
+    },
+  } } };
+})();`;
+
+const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, PATCH',
+  'access-control-allow-headers': 'Authorization, Content-Type, X-Goog-Drive-Resource-Keys',
+};
+
+/** An in-memory Google Drive API v3 with just the calls Plainsight makes. */
+export class FakeDrive {
+  constructor() {
+    this.files = new Map();
+    this.calls = [];
+    this.revoked = new Set();
+    this.failNext = null;
+    this.created = 0;
+  }
+
+  add({ id, name, mimeType = 'text/plain', bytes, canEdit = true, parents = ['root'] }) {
+    const file = { id, name, mimeType, bytes: Buffer.from(bytes), canEdit, parents, rev: 1 };
+    this.files.set(id, file);
+    return file;
+  }
+
+  /** Someone else edits the file in Drive. */
+  touch(id, bytes) {
+    const f = this.files.get(id);
+    f.bytes = Buffer.from(bytes);
+    f.rev++;
+  }
+
+  meta(f) {
+    return {
+      id: f.id,
+      name: f.name,
+      mimeType: f.mimeType,
+      size: String(f.bytes.length),
+      md5Checksum: md5(f.bytes),
+      headRevisionId: `rev${f.rev}`,
+      modifiedTime: new Date().toISOString(),
+      webViewLink: `https://drive.google.com/file/d/${f.id}/view`,
+      capabilities: { canEdit: f.canEdit, canRename: f.canEdit },
+    };
+  }
+
+  uploads(id) {
+    return this.calls.filter((c) => c.method === 'PATCH' && c.path === `/upload/drive/v3/files/${id}`);
+  }
+
+  async handle(route) {
+    const req = route.request();
+    const method = req.method();
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+    const url = new URL(req.url());
+    const auth = req.headers().authorization || '';
+    const json = (status, body) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    this.calls.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), auth, keys: req.headers()['x-goog-drive-resource-keys'] });
+
+    if (!auth.startsWith('Bearer tok-') || this.revoked.has(auth.slice(7))) {
+      return json(401, { error: { code: 401, message: 'Request had invalid authentication credentials.', errors: [{ reason: 'authError' }] } });
+    }
+    if (this.failNext) {
+      const { status, message } = this.failNext;
+      this.failNext = null;
+      return json(status, { error: { code: status, message, errors: [{ reason: 'backendError' }] } });
+    }
+
+    let m = /^\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
+    if (m) {
+      const f = this.files.get(m[1]);
+      if (!f) return json(404, { error: { code: 404, message: `File not found: ${m[1]}.`, errors: [{ reason: 'notFound' }] } });
+      if (method === 'GET' && url.searchParams.get('alt') === 'media') {
+        return route.fulfill({ status: 200, headers: { ...CORS, 'content-type': f.mimeType }, body: f.bytes });
+      }
+      if (method === 'GET') return json(200, this.meta(f));
+      if (method === 'PATCH') {
+        if (!f.canEdit) return json(403, { error: { code: 403, message: 'The user does not have sufficient permissions for this file.', errors: [{ reason: 'insufficientFilePermissions' }] } });
+        f.name = JSON.parse(req.postData()).name;
+        return json(200, this.meta(f));
+      }
+    }
+    m = /^\/upload\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
+    if (m && method === 'PATCH') {
+      const f = this.files.get(m[1]);
+      if (!f) return json(404, { error: { code: 404, message: 'File not found.', errors: [{ reason: 'notFound' }] } });
+      if (!f.canEdit) return json(403, { error: { code: 403, message: 'The user does not have sufficient permissions for this file.', errors: [{ reason: 'insufficientFilePermissions' }] } });
+      f.bytes = req.postDataBuffer() || Buffer.alloc(0);
+      f.rev++;
+      return json(200, this.meta(f));
+    }
+    if (url.pathname === '/upload/drive/v3/files' && method === 'POST') {
+      const body = req.postData();
+      const meta = JSON.parse(/\r\n\r\n(\{.*\})\r\n/.exec(body)[1]);
+      const id = `newfile${String(++this.created).padStart(6, '0')}`;
+      const f = this.add({ id, name: meta.name, mimeType: meta.mimeType, bytes: '', parents: meta.parents || ['root'] });
+      return json(200, this.meta(f));
+    }
+    return json(400, { error: { code: 400, message: `FakeDrive: unhandled ${method} ${url.pathname}` } });
+  }
+}
+
+/** A page wired to the fakes, collecting CSP violations, console errors and dialogs. */
+export async function openPage(context, origin, drive, { state, gisMode } = {}) {
+  const page = await context.newPage();
+  page.cspViolations = [];
+  page.errors = [];
+  page.dialogs = [];
+  await page.exposeFunction('__reportCsp', (v) => page.cspViolations.push(v));
+  await page.addInitScript((mode) => {
+    if (mode) window.__gisMode = mode;
+    document.addEventListener('securitypolicyviolation', (e) => window.__reportCsp(`${e.violatedDirective} ${e.blockedURI} ${e.sample || ''}`.trim()));
+  }, gisMode || null);
+  page.on('pageerror', (e) => page.errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') page.errors.push(m.text()); });
+  page.on('dialog', (d) => { page.dialogs.push(d.message()); d.dismiss(); });
+  await page.route('https://accounts.google.com/gsi/client', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: FAKE_GIS }));
+  await page.route('https://www.googleapis.com/**', (r) => drive.handle(r));
+  const query = state ? `?state=${encodeURIComponent(JSON.stringify(state))}` : '';
+  await page.goto(`${origin}${BASE}${query}`);
+  return page;
+}
+
+export const openState = (id, extra = {}) => ({ action: 'open', ids: [id], userId: '104857600000000000001', ...extra });

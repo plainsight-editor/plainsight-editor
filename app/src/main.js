@@ -1,0 +1,698 @@
+// Plainsight: open a text file from Google Drive's "Open with" (or "New") menu, edit it,
+// save it back in place. Everything runs in this page; see README.md for the design.
+
+import './style.css';
+import { CLIENT_ID, APP_NAME, MAX_BYTES, AUTOSAVE_DELAY_MS, RETRY_DELAY_MS } from './config.js';
+import * as auth from './auth.js';
+import * as drive from './drive.js';
+import { decodeFile, encodeText, applyEol, ENCODINGS, encodingLabel, EncodeError } from './encoding.js';
+import { createEditor } from './editor.js';
+import { $, el, showPage, message, setBanner, clearBanner, ask, setStatus } from './ui.js';
+
+// Clickjacking guard. GitHub Pages can't send a frame-ancestors header, so the stylesheet
+// keeps the page invisible until this script confirms it is the top-level window.
+if (window.top !== window.self) throw new Error('Plainsight does not run inside frames.');
+document.documentElement.classList.add('top');
+
+const prefs = {
+  get(key, fallback) {
+    try {
+      const v = localStorage.getItem(`plainsight.${key}`);
+      return v === null ? fallback : JSON.parse(v);
+    } catch {
+      return fallback;
+    }
+  },
+  set(key, value) {
+    try {
+      localStorage.setItem(`plainsight.${key}`, JSON.stringify(value));
+    } catch {
+      // Storage disabled: preferences just don't persist.
+    }
+  },
+};
+
+// ---------------------------------------------------------------- state
+
+const S = {
+  req: null, // what Drive asked for (parsed `state` parameter)
+  user: undefined, // Drive's user ID, a sign-in hint
+  id: null,
+  keys: {}, // resource keys for link-shared files
+  meta: null, // Drive metadata of the open file
+  bytes: null, // the file's bytes as last read from or written to Drive
+  readEncoding: 'utf-8', // the encoding `bytes` were decoded with
+  enc: 'utf-8', // encoding, BOM and line endings to save with
+  bom: false,
+  eol: 'lf',
+  known: {}, // {md5, rev} of the Drive version the editor is based on
+  readOnly: false,
+  forcedReadOnly: false,
+  isMarkdown: false,
+  gen: 0, // edit counter; savedGen is its value at the last successful save
+  savedGen: 0,
+  formatDirty: false,
+  saving: false,
+  pending: false,
+  conflict: false,
+  failed: false,
+  needAuth: false,
+  timer: 0,
+};
+const dirty = () => S.gen !== S.savedGen || S.formatDirty;
+const autosaveOn = () => prefs.get('autosave', true);
+
+const editor = createEditor($('#editor'), {
+  onChange() {
+    S.gen++;
+    S.failed = false;
+    refreshStatus();
+    schedulePreview();
+    scheduleSave();
+  },
+  onSave: () => save({ manual: true }),
+});
+
+// ---------------------------------------------------------------- the request from Drive
+
+const isId = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{10,200}$/.test(x);
+const isKey = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(x);
+
+function parseRequest() {
+  const raw = new URLSearchParams(window.location.search).get('state');
+  if (raw === null) return null;
+  const broken = { error: "The link from Google Drive is incomplete or damaged. Open the file from Drive again." };
+  let s;
+  try {
+    s = JSON.parse(raw);
+  } catch {
+    return broken;
+  }
+  if (!s || typeof s !== 'object') return broken;
+  const user = typeof s.userId === 'string' && /^[0-9A-Za-z._@-]{1,128}$/.test(s.userId) ? s.userId : undefined;
+  if (s.action === 'open') {
+    if (!Array.isArray(s.ids) || !s.ids.length) {
+      return Array.isArray(s.exportIds)
+        ? { error: 'That is a Google Docs, Sheets or Slides file. Plainsight edits plain-text files such as .txt and .md.' }
+        : broken;
+    }
+    const id = s.ids[0];
+    if (!isId(id)) return broken;
+    const key = s.resourceKeys && typeof s.resourceKeys === 'object' ? s.resourceKeys[id] : undefined;
+    return { action: 'open', id, user, resourceKey: isKey(key) ? key : undefined, more: s.ids.length - 1 };
+  }
+  if (s.action === 'create') {
+    const folderId = isId(s.folderId) ? s.folderId : undefined;
+    const folderKey = isKey(s.folderResourceKey) ? s.folderResourceKey : undefined;
+    return { action: 'create', user, folderId, folderKey };
+  }
+  return broken;
+}
+
+// ---------------------------------------------------------------- sign-in
+
+/**
+ * Wait for the user to sign in: a full page before a file is open, a banner after.
+ * Concurrent callers (an autosave and a rename, say) share one prompt and one result.
+ */
+let pendingSignIn = null;
+function signInPrompt({ inline, reason }) {
+  if (pendingSignIn) return pendingSignIn;
+  S.needAuth = true;
+  refreshStatus();
+  pendingSignIn = new Promise((resolve) => {
+    const render = (error) => {
+      const actions = [{ label: 'Continue with Google', primary: true, run: attempt }];
+      if (inline) {
+        setBanner('auth', {
+          kind: error ? 'error' : 'warn',
+          text: error || reason || 'Your Google sign-in has expired. Sign in again to keep saving; your text is safe in this tab.',
+          actions,
+          dismissible: false,
+        });
+      } else {
+        message(S.req?.action === 'create' ? 'New file' : 'Open with Plainsight', [
+          reason || 'Sign in with Google to open the file.',
+          'Plainsight only gets access to the files you open with it.',
+          error ? el('p', { class: 'error', text: error }) : null,
+        ], actions);
+      }
+    };
+    async function attempt() {
+      try {
+        const token = await auth.signIn({ user: S.user });
+        S.needAuth = false;
+        clearBanner('auth');
+        refreshStatus();
+        resolve(token);
+      } catch (e) {
+        render(e.message);
+      }
+    }
+    render();
+  }).finally(() => {
+    pendingSignIn = null;
+  });
+  return pendingSignIn;
+}
+
+async function accessToken({ inline = false } = {}) {
+  const cached = auth.tokenFor(S.user);
+  return (cached || await signInPrompt({ inline })).accessToken;
+}
+
+/** Run a Drive call with a token, signing in again once if Google says it expired. */
+async function withDrive(fn, { inline = false } = {}) {
+  const token = await accessToken({ inline });
+  try {
+    return await fn(token);
+  } catch (e) {
+    if (!(e instanceof drive.DriveError) || e.status !== 401) throw e;
+    auth.forget(S.user);
+    const fresh = await signInPrompt({ inline, reason: 'Your Google sign-in has expired. Sign in again to continue.' });
+    return fn(fresh.accessToken);
+  }
+}
+
+async function switchAccount() {
+  if (dirty() && !await confirmDiscard()) return;
+  auth.forget(S.user);
+  try {
+    await auth.signIn({ user: S.user, prompt: 'select_account' });
+  } catch (e) {
+    setBanner('auth', { kind: 'error', text: e.message });
+    return;
+  }
+  await openFile();
+}
+
+// ---------------------------------------------------------------- opening
+
+const isMarkdownFile = (meta) => /\.(md|markdown|mdown|mkdn?|mdwn)$/i.test(meta.name || '')
+  || meta.mimeType === 'text/markdown' || meta.mimeType === 'text/x-markdown';
+
+function driveLink(meta) {
+  try {
+    const url = new URL(meta?.webViewLink);
+    return url.protocol === 'https:' && /(^|\.)google\.com$/.test(url.hostname) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function openError(e) {
+  if (e instanceof drive.DriveError && (e.status === 404 || (e.status === 403 && !e.transient))) {
+    message("Plainsight can't open this file", [
+      `Google Drive says: ${e.message}`,
+      'If you use more than one Google account, the file may belong to another one.',
+    ], [
+      { label: 'Use another Google account', primary: true, run: switchAccount },
+      { label: 'Try again', run: openFile },
+    ]);
+  } else {
+    message("Couldn't load the file", e.message || String(e), [{ label: 'Try again', primary: true, run: openFile }]);
+  }
+}
+
+async function openFile() {
+  clearTimeout(S.timer);
+  let meta;
+  let bytes;
+  try {
+    await accessToken();
+    message('Opening…', 'Loading the file from Google Drive.');
+    meta = await withDrive((t) => drive.getMeta(t, S.id, S.keys));
+    if (String(meta.mimeType).startsWith('application/vnd.google-apps.')) {
+      const link = driveLink(meta);
+      message('Not a text file', `"${meta.name}" is a Google Docs, Sheets or other Google file. Plainsight edits plain-text files such as .txt and .md.`,
+        link ? [{ label: 'Open in Google Drive', primary: true, href: link }] : []);
+      return;
+    }
+    if (Number(meta.size) > MAX_BYTES) {
+      message('File too large', `"${meta.name}" is ${(Number(meta.size) / 1048576).toFixed(1)} MB. Plainsight opens files up to ${MAX_BYTES / 1048576} MB.`);
+      return;
+    }
+    bytes = await withDrive((t) => drive.download(t, S.id, S.keys));
+  } catch (e) {
+    openError(e);
+    return;
+  }
+  S.meta = meta;
+  S.bytes = bytes;
+  S.known = { md5: meta.md5Checksum, rev: meta.headRevisionId };
+  const decoded = decodeFile(bytes);
+  if (decoded.binary) {
+    message('This looks like a binary file', `"${meta.name}" doesn't look like text, and editing it here could damage it.`, [
+      { label: 'Show it as text, view only', run: () => present(decoded, { forceReadOnly: true }) },
+    ]);
+    return;
+  }
+  present(decoded);
+}
+
+/** Put a decoded file into the editor. */
+function present(decoded, { forceReadOnly = false } = {}) {
+  S.readEncoding = decoded.encoding;
+  S.enc = decoded.encoding;
+  S.bom = decoded.bom;
+  S.eol = decoded.eol;
+  S.forcedReadOnly = forceReadOnly;
+  S.readOnly = forceReadOnly || decoded.lossy || !S.meta.capabilities?.canEdit;
+  S.gen = 0;
+  S.savedGen = 0;
+  S.formatDirty = false;
+  S.conflict = false;
+  S.failed = false;
+  S.isMarkdown = isMarkdownFile(S.meta);
+
+  editor.load(decoded.text, { readOnly: S.readOnly, wrap: prefs.get('wrap', true) });
+  editor.setLanguage(S.meta.name);
+  showPage('workspace');
+  $('#bar-file').hidden = false;
+  $('#tools').hidden = false;
+  renderFileName();
+  setMode(prefs.get('mode', 'edit'));
+  syncMenu();
+  refreshStatus();
+
+  for (const key of ['readonly', 'eol', 'save', 'conflict', 'more']) clearBanner(key);
+  if (decoded.lossy) {
+    setBanner('readonly', { kind: 'warn', text: `This file isn't valid ${encodingLabel(decoded.encoding)}, so it's view-only to avoid damaging it. If the text looks wrong, pick another encoding under ⋯ → Reopen as.` });
+  } else if (forceReadOnly) {
+    setBanner('readonly', { kind: 'warn', text: 'Shown as text, view only.' });
+  } else if (!S.meta.capabilities?.canEdit) {
+    setBanner('readonly', { text: "View only: you don't have permission to edit this file." });
+  }
+  if (decoded.mixedEol && !S.readOnly) {
+    setBanner('eol', { text: `This file mixes line endings. Saving will use ${S.eol.toUpperCase()} throughout.` });
+  }
+  if (S.req?.more > 0) setBanner('more', { text: `Drive sent ${S.req.more + 1} files; Plainsight opened the first one.` });
+  if (!S.readOnly) editor.focus();
+}
+
+// ---------------------------------------------------------------- creating (Drive's "New" menu)
+
+const MIME_BY_EXT = {
+  md: 'text/markdown', markdown: 'text/markdown', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', json: 'application/json',
+  xml: 'text/xml', yaml: 'text/yaml', yml: 'text/yaml',
+};
+const mimeFor = (name) => MIME_BY_EXT[(/\.([a-z0-9]+)$/i.exec(name)?.[1] || '').toLowerCase()] || 'text/plain';
+
+async function createFile() {
+  message('New file', 'Choose a name for the new file.');
+  const name = await ask({
+    title: 'New file',
+    text: 'It is created in the Drive folder you were in. Use .txt for plain text or .md for Markdown.',
+    input: 'Untitled.txt',
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Create', primary: true }],
+  });
+  if (!name) {
+    message('Nothing created', 'You can close this tab.');
+    return;
+  }
+  try {
+    const keys = S.req.folderId && S.req.folderKey ? { [S.req.folderId]: S.req.folderKey } : {};
+    const meta = await withDrive((t) => drive.create(t, { name, mimeType: mimeFor(name), folderId: S.req.folderId, keys }));
+    S.id = meta.id;
+    S.keys = {};
+    S.req = { action: 'open', id: meta.id, user: S.user };
+    // Make a reload of this tab reopen the new file instead of creating another one.
+    const state = { action: 'open', ids: [meta.id], ...(S.user ? { userId: S.user } : {}) };
+    window.history.replaceState(null, '', `${window.location.pathname}?state=${encodeURIComponent(JSON.stringify(state))}`);
+  } catch (e) {
+    message("Couldn't create the file", e.message || String(e), [{ label: 'Try again', primary: true, run: createFile }]);
+    return;
+  }
+  await openFile();
+}
+
+// ---------------------------------------------------------------- saving
+
+function scheduleSave(delay = AUTOSAVE_DELAY_MS) {
+  clearTimeout(S.timer);
+  if (!autosaveOn() || S.readOnly || S.conflict || !dirty()) return;
+  S.timer = setTimeout(() => save(), delay);
+}
+
+function changedInDrive(remote) {
+  if (remote.md5Checksum && S.known.md5) return remote.md5Checksum !== S.known.md5;
+  return !!(remote.headRevisionId && S.known.rev && remote.headRevisionId !== S.known.rev);
+}
+
+async function save({ manual = false, force = false } = {}) {
+  clearTimeout(S.timer);
+  if (!S.meta || S.readOnly) return;
+  if (manual) S.conflict = false;
+  if (S.conflict && !force) return;
+  if (S.saving) {
+    S.pending = true;
+    return;
+  }
+  if (!dirty() && !force) {
+    refreshStatus();
+    return;
+  }
+
+  const gen = S.gen;
+  const format = { enc: S.enc, bom: S.bom, eol: S.eol };
+  let bytes;
+  try {
+    bytes = encodeText(applyEol(editor.text(), format.eol), format.enc, { bom: format.bom });
+  } catch (e) {
+    if (!(e instanceof EncodeError)) throw e;
+    S.failed = true;
+    refreshStatus();
+    setBanner('save', {
+      kind: 'error',
+      text: `Not saved. ${e.message}.`,
+      actions: [{
+        label: 'Save as UTF-8 instead',
+        primary: true,
+        run: () => {
+          S.enc = 'utf-8';
+          S.bom = false;
+          S.formatDirty = true;
+          syncMenu();
+          save({ manual: true });
+        },
+      }],
+    });
+    return;
+  }
+
+  S.saving = true;
+  refreshStatus();
+  try {
+    if (!force) {
+      const remote = await withDrive((t) => drive.getMeta(t, S.id, S.keys, 'md5Checksum,headRevisionId'), { inline: true });
+      if (changedInDrive(remote)) {
+        S.conflict = true;
+        showConflict();
+        return;
+      }
+    }
+    const result = await withDrive((t) => drive.upload(t, S.id, bytes, S.meta.mimeType, S.keys), { inline: true });
+    S.meta = { ...S.meta, ...result };
+    S.known = { md5: result.md5Checksum, rev: result.headRevisionId };
+    S.bytes = bytes;
+    S.readEncoding = format.enc;
+    S.savedGen = gen;
+    if (S.enc === format.enc && S.bom === format.bom && S.eol === format.eol) S.formatDirty = false;
+    S.failed = false;
+    S.conflict = false;
+    clearBanner('save');
+    clearBanner('conflict');
+  } catch (e) {
+    S.failed = true;
+    reportSaveError(e);
+  } finally {
+    S.saving = false;
+    refreshStatus();
+    syncMenu();
+    if (S.pending) {
+      S.pending = false;
+      if (dirty() && !S.failed) scheduleSave(0);
+    }
+  }
+}
+
+function reportSaveError(e) {
+  if (e instanceof drive.DriveError && e.transient) {
+    setBanner('save', {
+      kind: 'warn',
+      text: `Not saved yet: ${e.message}${autosaveOn() ? ' Trying again shortly.' : ''}`,
+      actions: [{ label: 'Retry now', primary: true, run: () => save({ manual: true }) }],
+    });
+    if (autosaveOn()) {
+      clearTimeout(S.timer);
+      S.timer = setTimeout(() => save({ manual: true }), RETRY_DELAY_MS);
+    }
+    return;
+  }
+  setBanner('save', {
+    kind: 'error',
+    text: `Not saved. Google Drive says: ${e.message || e}`,
+    actions: [{ label: 'Retry', primary: true, run: () => save({ manual: true }) }, { label: 'Copy my text', run: copyText }],
+  });
+}
+
+function showConflict() {
+  setBanner('conflict', {
+    kind: 'error',
+    text: 'This file was changed in Google Drive after you opened it (on another device, or by someone else). Your edits are not saved yet.',
+    actions: [
+      { label: 'Overwrite with mine', run: () => save({ force: true }) },
+      { label: "Load Drive's version", run: reloadFromDrive },
+      { label: 'Copy my text', run: copyText },
+    ],
+  });
+}
+
+async function copyText() {
+  try {
+    await navigator.clipboard.writeText(editor.text());
+    setBanner('copied', { text: 'Your text is on the clipboard.' });
+  } catch {
+    setBanner('copied', { kind: 'error', text: "Couldn't copy to the clipboard. Select all (Ctrl+A) and copy by hand." });
+  }
+}
+
+async function confirmDiscard() {
+  const answer = await ask({
+    title: 'Discard your changes?',
+    text: 'You have edits that are not saved to Google Drive yet.',
+    buttons: [{ label: 'Cancel', value: false }, { label: 'Discard', value: true, primary: true }],
+  });
+  return answer === true;
+}
+
+async function reloadFromDrive() {
+  if (dirty() && !await confirmDiscard()) return;
+  await openFile();
+}
+
+// ---------------------------------------------------------------- header, menu, modes
+
+function refreshStatus() {
+  if (!S.meta) return;
+  let kind = 'saved';
+  let text = 'Saved';
+  if (S.readOnly) [kind, text] = ['readonly', 'View only'];
+  else if (S.needAuth) [kind, text] = ['error', 'Sign in to save'];
+  else if (S.saving) [kind, text] = ['saving', 'Saving…'];
+  else if (S.conflict) [kind, text] = ['error', 'Changed in Drive'];
+  else if (S.failed) [kind, text] = ['error', 'Not saved'];
+  else if (dirty()) [kind, text] = ['dirty', 'Unsaved changes'];
+  setStatus(kind, text);
+  const saveButton = $('#save');
+  saveButton.hidden = S.readOnly;
+  saveButton.disabled = !dirty() && !S.conflict && !S.failed;
+  const parts = [];
+  if (S.enc !== 'utf-8' || S.bom) parts.push(encodingLabel(S.enc).replace(/ \(.*\)$/, '') + (S.bom && S.enc === 'utf-8' ? ' BOM' : ''));
+  if (S.eol !== 'lf') parts.push(S.eol.toUpperCase());
+  $('#format').textContent = parts.join(' · ');
+}
+
+function renderFileName() {
+  const button = $('#file-name');
+  button.textContent = S.meta.name;
+  button.disabled = !S.meta.capabilities?.canRename;
+  button.title = button.disabled ? S.meta.name : 'Rename';
+  document.title = `${S.meta.name} – ${APP_NAME}`;
+}
+
+async function renameFile() {
+  const name = await ask({
+    title: 'Rename file',
+    input: S.meta.name,
+    buttons: [{ label: 'Cancel', value: null }, { label: 'Rename', primary: true }],
+  });
+  if (!name || name === S.meta.name) return;
+  try {
+    const result = await withDrive((t) => drive.rename(t, S.id, name, S.keys), { inline: true });
+    S.meta = { ...S.meta, ...result };
+    renderFileName();
+    editor.setLanguage(S.meta.name);
+    S.isMarkdown = isMarkdownFile(S.meta);
+    setMode(prefs.get('mode', 'edit'));
+  } catch (e) {
+    setBanner('rename', { kind: 'error', text: `Not renamed. Google Drive says: ${e.message || e}` });
+  }
+}
+
+function setMode(mode) {
+  const m = S.isMarkdown && ['edit', 'split', 'preview'].includes(mode) ? mode : 'edit';
+  $('#workspace').dataset.mode = m;
+  $('#view-mode').hidden = !S.isMarkdown;
+  for (const b of document.querySelectorAll('#view-mode button')) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
+  if (m !== 'edit') renderPreview();
+}
+
+let previewTimer = 0;
+function schedulePreview() {
+  if ($('#workspace').dataset.mode === 'edit') return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(renderPreview, 250);
+}
+
+async function renderPreview() {
+  const { renderInto } = await import('./markdown.js');
+  renderInto($('#preview'), editor.text());
+}
+
+function fillEncodingSelect(select) {
+  select.replaceChildren(...ENCODINGS.map((e) => el('option', { value: e.id, text: e.label })));
+}
+
+function syncMenu() {
+  if (!S.meta) return;
+  $('#reopen-as').value = S.readEncoding;
+  $('#save-in').value = S.enc;
+  $('#eol').value = S.eol;
+  for (const id of ['#save-in', '#eol']) $(id).disabled = S.readOnly;
+  $('#wrap').checked = prefs.get('wrap', true);
+  $('#autosave').checked = autosaveOn();
+  const link = driveLink(S.meta);
+  $('#drive-link').hidden = !link;
+  if (link) $('#drive-link').href = link;
+}
+
+function closeMenu() {
+  $('#menu').hidden = true;
+  $('#menu-btn').setAttribute('aria-expanded', 'false');
+}
+
+function wireHeader() {
+  fillEncodingSelect($('#reopen-as'));
+  fillEncodingSelect($('#save-in'));
+  $('#file-name').addEventListener('click', renameFile);
+  $('#save').addEventListener('click', () => save({ manual: true }));
+  for (const b of document.querySelectorAll('#view-mode button')) {
+    b.addEventListener('click', () => {
+      prefs.set('mode', b.dataset.mode);
+      setMode(b.dataset.mode);
+    });
+  }
+  $('#menu-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = $('#menu').hidden;
+    $('#menu').hidden = !open;
+    $('#menu-btn').setAttribute('aria-expanded', String(open));
+  });
+  document.addEventListener('click', (e) => {
+    if (!$('#menu').hidden && !$('#menu').contains(e.target)) closeMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('#menu').hidden) closeMenu();
+  });
+
+  $('#reopen-as').addEventListener('change', async (e) => {
+    const encoding = e.target.value;
+    if (dirty() && !await confirmDiscard()) {
+      e.target.value = S.readEncoding;
+      return;
+    }
+    closeMenu();
+    present(decodeFile(S.bytes, encoding), { forceReadOnly: S.forcedReadOnly });
+  });
+  $('#save-in').addEventListener('change', (e) => {
+    S.enc = e.target.value;
+    S.bom = S.enc.startsWith('utf-16') ? true : (S.enc === 'utf-8' && S.bom);
+    S.formatDirty = true;
+    refreshStatus();
+    scheduleSave();
+  });
+  $('#eol').addEventListener('change', (e) => {
+    S.eol = e.target.value;
+    S.formatDirty = true;
+    clearBanner('eol');
+    refreshStatus();
+    scheduleSave();
+  });
+  $('#wrap').addEventListener('change', (e) => {
+    prefs.set('wrap', e.target.checked);
+    editor.setWrap(e.target.checked);
+  });
+  $('#autosave').addEventListener('change', (e) => {
+    prefs.set('autosave', e.target.checked);
+    refreshStatus();
+    scheduleSave();
+  });
+  $('#switch-account').addEventListener('click', () => {
+    closeMenu();
+    switchAccount();
+  });
+}
+
+// ---------------------------------------------------------------- landing page
+
+function landing() {
+  showPage('landing');
+  const button = $('#connect');
+  const result = $('#connect-result');
+  if (!CLIENT_ID) {
+    button.disabled = true;
+    result.textContent = 'This copy of Plainsight has no Google client ID configured yet.';
+    return;
+  }
+  button.addEventListener('click', async () => {
+    result.textContent = '';
+    try {
+      const token = await auth.signIn();
+      result.textContent = token.installed
+        ? 'Connected. In Google Drive, right-click a text file and choose Open with → Plainsight. The first time, it can take a few minutes to show up.'
+        : 'Signed in, but without permission to add Plainsight to the "Open with" menu. Connect again and allow it.';
+    } catch (e) {
+      result.textContent = e.message;
+    }
+  });
+}
+
+// ---------------------------------------------------------------- start
+
+window.addEventListener('beforeunload', (e) => {
+  if (S.meta && !S.readOnly && (dirty() || S.saving)) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+// Phones rarely fire beforeunload: save as soon as the tab goes to the background.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && autosaveOn() && dirty()) save();
+});
+window.addEventListener('keydown', (e) => {
+  // The editor handles Ctrl+S itself when it has focus (and marks the event handled).
+  if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    save({ manual: true });
+  }
+});
+
+function main() {
+  wireHeader();
+  const req = parseRequest();
+  if (!req) {
+    landing();
+    return;
+  }
+  if (req.error) {
+    message(APP_NAME, req.error);
+    return;
+  }
+  if (!CLIENT_ID) {
+    message('Not configured', 'This copy of Plainsight has no Google client ID configured yet.');
+    return;
+  }
+  S.req = req;
+  S.user = req.user;
+  if (req.action === 'open') {
+    S.id = req.id;
+    S.keys = req.resourceKey ? { [req.id]: req.resourceKey } : {};
+    openFile();
+  } else {
+    createFile();
+  }
+}
+
+main();

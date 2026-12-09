@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- GitHub Pages can't send security headers, so the policy is set here; build.mjs fills it in.
+     All paths are relative: the site is served from /plainsight-editor/. -->
+<meta http-equiv="Content-Security-Policy" content="%CSP%">
+<meta name="referrer" content="strict-origin">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Plainsight: a plain-text editor for Google Drive.">
+<title>Plainsight</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="%CSS%">
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script type="module" src="%JS%"></script>
+</head>
+<body>
+<header class="bar">
+  <img class="logo" src="icon.svg" alt="Plainsight" width="28" height="28">
+  <div class="file" id="bar-file" hidden>
+    <button type="button" id="file-name" class="file-name" title="Rename"></button>
+    <span id="status" class="status" role="status" aria-live="polite"></span>
+    <span id="format" class="format"></span>
+  </div>
+  <div class="tools" id="tools" hidden>
+    <div class="seg" id="view-mode" role="group" aria-label="View" hidden>
+      <button type="button" data-mode="edit">Edit</button>
+      <button type="button" data-mode="split" class="wide-only">Split</button>
+      <button type="button" data-mode="preview">Preview</button>
+    </div>
+    <button type="button" id="save" class="primary">Save</button>
+    <button type="button" id="menu-btn" class="icon" aria-haspopup="true" aria-expanded="false" aria-controls="menu" title="More">⋯</button>
+  </div>
+</header>
+
+<div class="menu" id="menu" hidden>
+  <label>Characters look wrong? Reopen as <select id="reopen-as"></select></label>
+  <label>Save in <select id="save-in"></select></label>
+  <label>Line endings
+    <select id="eol">
+      <option value="lf">LF (Linux, macOS)</option>
+      <option value="crlf">CRLF (Windows)</option>
+      <option value="cr">CR (classic Mac)</option>
+    </select>
+  </label>
+  <label class="check"><input type="checkbox" id="wrap"> Wrap long lines</label>
+  <label class="check"><input type="checkbox" id="autosave"> Save automatically</label>
+  <hr>
+  <a id="drive-link" target="_blank" rel="noopener noreferrer">Show in Google Drive</a>
+  <button type="button" id="switch-account">Use another Google account</button>
+</div>
+
+<div id="banners" class="banners"></div>
+
+<main>
+  <section id="landing" class="page landing" data-page hidden>
+    <h1><img src="icon.svg" alt="" width="40" height="40"> Plainsight</h1>
+    <p class="lead">A plain-text editor for Google Drive. Open <code>.txt</code>, <code>.md</code> and other text
+      files from Drive's <b>Open with</b> menu, edit them, and they are saved back to the same file.</p>
+    <ol>
+      <li>
+        <p>Connect Plainsight to your Google account (once per account):</p>
+        <p><button type="button" id="connect" class="primary">Connect Google Drive</button></p>
+        <p id="connect-result" class="note" role="status"></p>
+      </li>
+      <li><p>In Google Drive, right-click a text file and choose <b>Open with → Plainsight</b>.
+        For a new file: <b>New → More → Plainsight</b>.</p></li>
+    </ol>
+    <h2>Privacy</h2>
+    <ul>
+      <li>Your files travel only between your browser and Google. Plainsight has no server: this page is
+        static files on GitHub Pages, which never sees your files or your Google sign-in.</li>
+      <li>Plainsight can open only the files you open or create with it, not the rest of your Drive.</li>
+      <li>To remove it: Google Drive → Settings → Manage apps → Plainsight → Options → Disconnect from Drive.</li>
+    </ul>
+    <p class="note">
+      <a href="https://github.com/plainsight-editor/plainsight-editor" target="_blank" rel="noopener noreferrer">Source code</a>
+      · <a href="third-party-licenses.txt" target="_blank" rel="noopener noreferrer">Licenses</a>
+    </p>
+  </section>
+
+  <section id="message" class="page" data-page hidden aria-live="polite"></section>
+
+  <div id="workspace" class="workspace" data-page hidden>
+    <div id="editor" class="editor"></div>
+    <article id="preview" class="preview" aria-label="Markdown preview"></article>
+  </div>
+</main>
+
+<dialog id="dialog"></dialog>
+</body>
+</html>
