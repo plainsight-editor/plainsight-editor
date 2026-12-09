@@ -35,6 +35,16 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
   choice is remembered and applies to the stats, charts, readouts, colour range, popups and scale
   bar. Leaflet's scale bar has no nautical miles, so it stays metric for NM. In Split view the map
   follows the text as you edit. KMZ (zipped KML, e.g. from Google My Maps) is view-only.
+- Sharing: **⋯ → Copy share link** copies `…/plainsight-editor/?file=<id>`. The link has no
+  account ID in it, and on a phone it opens the share sheet instead. When someone opens it:
+  - A file shared in Drive as "Anyone with the link" opens **without signing in**, view-only
+    (read with the API key), with **Sign in to edit**.
+  - Otherwise they sign in. If Plainsight hasn't been given that file in their account yet
+    (Google's `drive.file` rule), **Google's file picker** opens showing just that file, and
+    one click grants Plainsight access to it.
+  - If Plainsight already has the file, it opens directly.
+
+  Who may open or edit is always decided by the file's sharing in Drive.
 - Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
   several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
   20 MB a file opens view-only, and **Edit anyway** unlocks it (every save of it uploads the
@@ -101,6 +111,13 @@ so it is locked down even though there is nothing on the server to attack:
   background with a Retry button. KML names are shown as text; descriptions (HTML) go through
   DOMPurify. KMZ unzipping is capped at 200 MB per KML. Leaflet, toGeoJSON and fflate are
   bundled, not loaded from a CDN.
+- **Sharing:** the API key is public by design: it is in the page. It is restricted in the
+  Cloud console to this site (plus `docs.google.com`, which the picker needs) and to the Drive and
+  Picker APIs. Anonymous requests carry only the key and work only for public files. The
+  picker's loader comes from `apis.google.com` (in `script-src`), is fetched only when needed
+  through a Trusted Types policy that allows exactly that one URL (`plainsight-script`), and
+  uses its own policy `gapi#gapi`. The picker iframe is the only new `frame-src`
+  (`docs.google.com`).
 - **Clickjacking:** Pages can't send `frame-ancestors`, so the stylesheet hides the page and
   the script reveals it only when it is the top window. Inside a frame it stays invisible
   even with scripts blocked.
@@ -143,10 +160,19 @@ a static page without scripts). Keep that page true when what the app does chang
    - **Audience:** External, publishing status **Testing**. Test users = everyone allowed to use it.
    - **Data access:** add `https://www.googleapis.com/auth/drive.file` and
      `https://www.googleapis.com/auth/drive.install`.
-3. **Clients → Create client → Web application:** authorized JavaScript origin
+3. **APIs & Services → Library:** enable the **Google Picker API** too (sharing).
+   **Credentials → Create credentials → API key**, restricted:
+   - Application restrictions → **Websites**: `https://plainsight-editor.github.io/*` and
+     `https://docs.google.com/*` (the picker runs there and fails without it).
+   - API restrictions: **Google Picker API** and **Google Drive API** only.
+
+   Put the key in `app/plainsight.config.json` as `apiKey`. `projectNumber` is the
+   project number, which the picker uses as its app ID; it's the first part of the client ID.
+   Without a key, public links and the picker are off.
+4. **Clients → Create client → Web application:** authorized JavaScript origin
    `https://plainsight-editor.github.io`, no redirect URIs. Put the client ID into
    `app/plainsight.config.json` (it is public by design).
-4. **APIs & Services → Google Drive API → Drive UI integration:**
+5. **APIs & Services → Google Drive API → Drive UI integration:**
 
    | field | value |
    | --- | --- |
@@ -160,7 +186,7 @@ a static page without scripts). Keep that page true when what the app does chang
    | Secondary file extensions | `log`, `csv`, `tsv`, `json`, `yaml`, `yml`, `toml`, `ini`, `conf`, `cfg`, `xml`, `html`, `css`, `js`, `ts`, `py`, `sh`, `srt`, `tex` |
    | Creating files | ticked, New URL `https://plainsight-editor.github.io/plainsight-editor/` |
 
-5. Open <https://plainsight-editor.github.io/plainsight-editor/>, press **Connect Google Drive** once per Google
+6. Open <https://plainsight-editor.github.io/plainsight-editor/>, press **Connect Google Drive** once per Google
    account. That grants `drive.install`, and Plainsight then appears under Open with (it can
    take a few minutes, and icons up to 24 h).
 
@@ -189,7 +215,8 @@ Pushing to `main` runs the tests and deploys (`.github/workflows/pages.yml`).
 | `app/src/main.js` | the flow: Drive request → sign-in → open → edit → save; conflicts, errors |
 | `app/src/encoding.js` | encoding detection, decoding, encoding back byte for byte |
 | `app/src/auth.js` | Google Identity Services token client, token cache |
-| `app/src/drive.js` | the Drive API calls (fetch, no Google client library) |
+| `app/src/drive.js` | the Drive API calls (fetch, no Google client library), signed in or anonymous for public files |
+| `app/src/picker.js` | Google's file picker, loaded on demand, to grant access to a shared file |
 | `app/src/editor.js` | CodeMirror setup |
 | `app/src/markdown.js` | sanitized Markdown preview (loaded only for Markdown files) |
 | `app/src/safehtml.js` | DOMPurify setup shared by previews and map popups; the Trusted Types default policy |

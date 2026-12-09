@@ -35,7 +35,8 @@ async function send(url, { token, method = 'GET', headers = {}, body, keys }) {
     res = await fetch(url, {
       method,
       body,
-      headers: { Authorization: `Bearer ${token}`, ...keyHeader(keys), ...headers },
+      // No token: an anonymous request with the API key in the URL (public files only).
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...keyHeader(keys), ...headers },
       cache: 'no-store',
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
@@ -72,6 +73,18 @@ export function getMeta(token, id, keys, fields = META_FIELDS) {
 
 export function download(token, id, keys) {
   return call(fileUrl(API, id, { alt: 'media' }), { token, keys, as: 'bytes' });
+}
+
+/**
+ * A file shared as "Anyone with the link", read without signing in: the request carries only
+ * the API key. Google answers 403/404 for anything that isn't public.
+ */
+export function getMetaPublic(apiKey, id, keys) {
+  return call(fileUrl(API, id, { fields: META_FIELDS, key: apiKey }), { token: null, keys });
+}
+
+export function downloadPublic(apiKey, id, keys) {
+  return call(fileUrl(API, id, { alt: 'media', key: apiKey }), { token: null, keys, as: 'bytes' });
 }
 
 /**

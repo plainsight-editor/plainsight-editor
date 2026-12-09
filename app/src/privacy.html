@@ -65,6 +65,18 @@ anywhere by Plainsight. Closing the tab discards them.</p>
     <a href="https://osmfoundation.org/wiki/Privacy_Policy">OpenStreetMap Foundation's privacy policy</a>.</li>
 </ul>
 
+<h2>Shared links</h2>
+<p>A Plainsight share link contains the Drive ID of a file, not its contents and not your account.
+When someone opens it:</p>
+<ul>
+  <li>If the file is shared in Google Drive as "Anyone with the link", Plainsight reads it from
+    Google without anyone signing in, using Plainsight's own API key. It is then view-only.</li>
+  <li>Otherwise they sign in, and Google's file picker (served by Google from
+    <code>docs.google.com</code>) asks them once to confirm the file. That gives Plainsight access
+    to that one file in their account, and nothing else. Who may open or edit the file is decided by
+    its sharing settings in Google Drive, not by Plainsight.</li>
+</ul>
+
 <h2>Google API Services User Data Policy</h2>
 <p>Plainsight's use and transfer of information received from Google APIs adheres to the
 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
