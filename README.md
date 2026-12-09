@@ -21,8 +21,14 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
   moving time, speed, climb and elevation range. Below the map are **elevation and speed charts**,
   stacked and sharing one axis that switches between **distance and time**. Hovering a chart
   marks the spot on the map and reads out every value there. **Colour** (top right of the
-  map) colours the track by elevation (blue) or speed (orange) in five bins. The lowest and
-  highest values can be edited, and **Auto** resets them. Speed is averaged over 30 s
+  map) colours the track by elevation (blue by default) or speed (orange by default) in five
+  bins. Other palettes are available: green, purple and grey (single hue), plus Viridis,
+  Cividis (colour-blind safe), Magma and Heat. **⇄** reverses a palette, and each measure
+  remembers its own palette. The lowest and highest values can be edited, and **Auto**
+  resets them. The single-hue palettes pass the dataviz ordinal-ramp checks against OSM's land
+  colour. The multi-hue ones have a light end that is faint on the map, so the dark casing
+  under coloured tracks carries it. There are no rainbow palettes, because rainbows show
+  bands that aren't in the data. Speed is averaged over 30 s
   windows, so GPS jitter doesn't show as spikes, and its automatic colour range spans the
   5th to 95th percentile. In Split view the map follows the text as you edit. KMZ (zipped KML,
   e.g. from Google My Maps) is view-only.

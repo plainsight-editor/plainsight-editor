@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   haversine, extractLines, countPoints, trackStats, trackSeries, smoothSpeeds, autoRange, binOf,
-  colourRuns, chartPoints, nearestIndex, quantile, RAMPS,
+  colourRuns, chartPoints, nearestIndex, quantile, PALETTES, DEFAULT_PALETTE, paletteColors,
   formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
 } from '../../src/geo.js';
 
@@ -111,8 +111,13 @@ test('binOf and colourRuns', () => {
   assert.deepEqual(runs.map((r) => r.bin), [0, 1, 2, 3]);
   assert.equal(runs[0].coords.length, 3, 'consecutive segments in one bin share a run');
   assert.deepEqual(runs[1].coords[0], runs[0].coords.at(-1), 'runs join up');
-  assert.equal(RAMPS.ele.length, 5);
-  assert.equal(RAMPS.speed.length, 5);
+  for (const [name, p] of Object.entries(PALETTES)) {
+    assert.equal(p.colors.length, 5, name);
+    assert.ok(p.colors.every((c) => /^#[0-9a-f]{6}$/.test(c)), name);
+  }
+  assert.deepEqual(paletteColors('blue', 'ele'), PALETTES.blue.colors);
+  assert.deepEqual(paletteColors('viridis', 'ele', true), [...PALETTES.viridis.colors].reverse());
+  assert.deepEqual(paletteColors('nope', 'speed'), PALETTES[DEFAULT_PALETTE.speed].colors);
 });
 
 test('chartPoints thins but keeps peaks; nearestIndex finds the closest x', () => {

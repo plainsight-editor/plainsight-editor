@@ -246,14 +246,34 @@ export function nearestIndex(points, xKey, x) {
 }
 
 /**
- * Sequential ramps for colouring the track: dataviz palette steps 300-700, validated as
- * ordinal ramps against OpenStreetMap's land colour (#f2efe9): blue for elevation, and an
- * orange with the same lightness steps (hue of the palette's categorical orange) for speed.
+ * Palettes for colouring the track: five colours each, for low → high values.
+ * - Single hue (blue, orange, green, purple, grey): dataviz palette lightness steps 300-700,
+ *   blue being the palette's own sequential ramp and the others the same steps in the hue of
+ *   a categorical slot; validated as ordinal ramps against OSM's land colour (#f2efe9).
+ * - Multi-hue (viridis, cividis, magma, heat): sampled from d3-scale-chromatic 3.1.0
+ *   (viridis/cividis/magma at 0.1…0.9, YlOrRd at 0.3…1). Perceptually ordered, but their
+ *   light end is faint on the light map; the dark casing under coloured tracks carries it.
+ * Defaults: blue for elevation, orange for speed (the chart colours).
  */
-export const RAMPS = {
-  ele: ['#6da7ec', '#3987e5', '#256abf', '#184f95', '#0d366b'],
-  speed: ['#e68764', '#d95923', '#b44005', '#8a2e00', '#611e00'],
+export const PALETTES = {
+  blue: { label: 'Blue', colors: ['#6da7ec', '#3987e5', '#256abf', '#184f95', '#0d366b'] },
+  orange: { label: 'Orange', colors: ['#e68764', '#d95923', '#b44005', '#8a2e00', '#611e00'] },
+  green: { label: 'Green', colors: ['#71b86b', '#35a030', '#1a8117', '#096207', '#014501'] },
+  purple: { label: 'Purple', colors: ['#9996fa', '#7c6ff6', '#6254ce', '#493da1', '#322874'] },
+  grey: { label: 'Grey', colors: ['#a3a3a3', '#878787', '#6b6b6b', '#505050', '#373737'] },
+  viridis: { label: 'Viridis', colors: ['#482475', '#355f8d', '#21918c', '#44bf70', '#bddf26'] },
+  cividis: { label: 'Cividis (colour-blind safe)', colors: ['#0a326a', '#4d566d', '#7f7c75', '#ada476', '#ead156'] },
+  magma: { label: 'Magma', colors: ['#140e36', '#641a80', '#b73779', '#f7705c', '#fecf92'] },
+  heat: { label: 'Heat', colors: ['#fec965', '#fd923f', '#f54528', '#cb0c22', '#800026'] },
 };
+
+export const DEFAULT_PALETTE = { ele: 'blue', speed: 'orange' };
+
+/** The five colours of a palette for a metric (unknown names fall back to its default). */
+export function paletteColors(name, metric, reverse = false) {
+  const colors = [...(PALETTES[name] || PALETTES[DEFAULT_PALETTE[metric]]).colors];
+  return reverse ? colors.reverse() : colors;
+}
 
 const group = (n) => Math.round(n).toLocaleString('en-US').replace(/,/g, ' ');
 

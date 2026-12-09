@@ -344,8 +344,11 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-to
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
   font-size: 13px;
 }
+.geo-colour .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .geo-colour label { display: flex; align-items: center; gap: 6px; }
-.geo-colour select { min-height: 28px; font-size: 13px; padding: 2px 6px; }
+.geo-colour select { min-height: 28px; font-size: 13px; padding: 2px 6px; max-width: 150px; }
+.geo-colour .reverse { min-height: 26px; font-size: 14px; padding: 0 6px; }
+.geo-colour .reverse[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .geo-colour .legend { display: flex; align-items: center; gap: 4px; }
 .geo-colour input { width: 62px; min-height: 26px; padding: 2px 4px; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
 .geo-colour input[aria-invalid="true"] { border-color: var(--error); }

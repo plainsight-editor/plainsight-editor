@@ -13,7 +13,7 @@ import { gpx, kml } from '@tmcw/togeojson';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
   extractLines, countPoints, trackStats, trackSeries, autoRange, binOf, colourRuns, chartPoints,
-  nearestIndex, RAMPS, formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
+  nearestIndex, PALETTES, DEFAULT_PALETTE, paletteColors, formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
 } from './geo.js';
 import { sanitizeRich } from './safehtml.js';
 import { el } from './ui.js';
@@ -131,25 +131,31 @@ function statsChips(geojson, lines) {
 }
 
 /**
- * The "Colour" control on the map: Plain / Elevation / Speed, and for the last two a legend
- * of five bins with editable lowest and highest values and an Auto (reset) button.
+ * The "Colour" control on the map: Plain / Elevation / Speed, a palette and Reverse, and for
+ * elevation and speed a legend of five bins with editable lowest and highest values and an
+ * Auto (reset) button.
  */
-function colourControl({ onMode, onRange, onAuto }) {
-  const select = el('select', { 'aria-label': 'Colour the track by' },
+function colourControl({ onMode, onRange, onAuto, onPalette, onReverse }) {
+  const select = el('select', { class: 'mode', 'aria-label': 'Colour the track by' },
     el('option', { value: 'plain', text: 'Plain' }),
     el('option', { value: 'ele', text: 'Elevation' }),
     el('option', { value: 'speed', text: 'Speed' }));
+  const palette = el('select', { class: 'palette', 'aria-label': 'Palette', hidden: true },
+    Object.entries(PALETTES).map(([value, p]) => el('option', { value, text: p.label })));
+  const reverse = el('button', { type: 'button', class: 'reverse', text: '⇄', title: 'Reverse the colours', 'aria-label': 'Reverse the colours', 'aria-pressed': 'false' });
   const min = el('input', { type: 'number', inputmode: 'decimal', class: 'range-min', 'aria-label': 'Lowest value' });
   const max = el('input', { type: 'number', inputmode: 'decimal', class: 'range-max', 'aria-label': 'Highest value' });
   const swatches = Array.from({ length: BINS }, () => el('span', { class: 'swatch' }));
   const unit = el('span', { class: 'unit' });
   const auto = el('button', { type: 'button', class: 'auto', text: 'Auto', title: "Reset to this track's range" });
-  const legend = el('div', { class: 'legend', hidden: true }, min, el('span', { class: 'swatches' }, swatches), max, unit, auto);
-  const box = el('div', { class: 'geo-colour' }, el('label', {}, el('span', { text: 'Colour' }), select), legend);
+  const legend = el('div', { class: 'legend', hidden: true }, min, el('span', { class: 'swatches' }, swatches), max, unit, reverse, auto);
+  const box = el('div', { class: 'geo-colour' }, el('div', { class: 'row' }, el('label', {}, el('span', { text: 'Colour' }), select), palette), legend);
   L.DomEvent.disableClickPropagation(box);
   L.DomEvent.disableScrollPropagation(box);
 
   select.addEventListener('change', () => onMode(select.value));
+  palette.addEventListener('change', () => onPalette(palette.value));
+  reverse.addEventListener('click', () => onReverse(reverse.getAttribute('aria-pressed') !== 'true'));
   const changed = () => {
     const lo = Number(min.value);
     const hi = Number(max.value);
@@ -165,11 +171,14 @@ function colourControl({ onMode, onRange, onAuto }) {
   const Control = L.Control.extend({ onAdd: () => box });
   return {
     control: new Control({ position: 'topright' }),
-    update({ mode, available, range }) {
+    update({ mode, available, range, colors, paletteName, reversed }) {
       for (const option of select.options) option.disabled = option.value !== 'plain' && !available[option.value];
       select.value = mode;
       legend.hidden = mode === 'plain' || !range;
+      palette.hidden = legend.hidden;
       if (legend.hidden) return;
+      palette.value = paletteName;
+      reverse.setAttribute('aria-pressed', String(reversed));
       const metric = METRICS[mode];
       const [lo, hi] = range;
       min.value = String(+lo.toFixed(metric.digits));
@@ -181,7 +190,7 @@ function colourControl({ onMode, onRange, onAuto }) {
       unit.textContent = metric.unit;
       const width = (hi - lo) / BINS;
       swatches.forEach((s, i) => {
-        s.style.backgroundColor = RAMPS[mode][i];
+        s.style.backgroundColor = colors[i];
         const from = i === 0 ? `below ${(lo + width).toFixed(metric.digits)}` : null;
         const to = i === BINS - 1 ? `${(lo + width * i).toFixed(metric.digits)} and above` : null;
         s.title = `${from || to || `${(lo + width * i).toFixed(metric.digits)}–${(lo + width * (i + 1)).toFixed(metric.digits)}`} ${metric.unit}`;
@@ -259,6 +268,8 @@ export function createGeoView(container, { prefs } = {}) {
   let bounds = null;
   let mode = pref.get('geo.colour', 'plain');
   const userRange = { ele: null, speed: null }; // null: automatic
+  const paletteOf = (metric) => pref.get(`geo.palette.${metric}`, DEFAULT_PALETTE[metric]);
+  const reversedOf = (metric) => pref.get(`geo.reverse.${metric}`, false) === true;
   const available = { ele: false, speed: false };
   const rangeFor = (metric) => userRange[metric] || autoRange(series, metric);
 
@@ -274,6 +285,14 @@ export function createGeoView(container, { prefs } = {}) {
     },
     onAuto() {
       userRange[mode] = null;
+      drawLines();
+    },
+    onPalette(name) {
+      pref.set(`geo.palette.${mode}`, name);
+      drawLines();
+    },
+    onReverse(value) {
+      pref.set(`geo.reverse.${mode}`, value);
       drawLines();
     },
   });
@@ -299,6 +318,7 @@ export function createGeoView(container, { prefs } = {}) {
     lines?.remove();
     const active = mode !== 'plain' && available[mode] ? mode : 'plain';
     const range = active === 'plain' ? null : rangeFor(active);
+    const colors = range ? paletteColors(paletteOf(active), active, reversedOf(active)) : null;
     if (!range) {
       lines = L.geoJSON({ type: 'FeatureCollection', features: geojson.features.filter(isLine) }, {
         renderer,
@@ -315,7 +335,7 @@ export function createGeoView(container, { prefs } = {}) {
         for (const run of colourRuns(pts, active, range, BINS)) {
           L.polyline(run.coords, {
             renderer,
-            color: run.bin < 0 ? '#9ca3af' : RAMPS[active][run.bin],
+            color: run.bin < 0 ? '#9ca3af' : colors[run.bin],
             weight: 5,
             opacity: 1,
             interactive: false,
@@ -325,7 +345,7 @@ export function createGeoView(container, { prefs } = {}) {
       }
     }
     lines.addTo(map);
-    colours.update({ mode: active, available, range });
+    colours.update({ mode: active, available, range, colors, paletteName: range ? paletteOf(active) : null, reversed: range ? reversedOf(active) : false });
   }
 
   /** Elevation and speed charts, stacked, sharing one x axis (distance or time). */

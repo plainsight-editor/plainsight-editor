@@ -108,7 +108,7 @@ test('colour the track by elevation or speed, with an adjustable range', T, asyn
   const id = 'fileGpxColourAA1';
   const { context, drive, page } = await openAndSignIn([{ id, name: 'walk.gpx', bytes: GPX }]);
   await page.locator('.geo-map path.leaflet-interactive').first().waitFor({ state: 'attached' });
-  const select = page.locator('.geo-colour select');
+  const select = page.locator('.geo-colour select.mode');
   assert.equal(await select.inputValue(), 'plain');
   assert.equal(await page.locator('.geo-colour .legend').isVisible(), false);
   const bins = async () => (await page.locator('.geo-map path.geo-run').evaluateAll((ps) => ps.map((p) => p.getAttribute('class').match(/geo-bin-(-?\d)/)[1])));
@@ -136,6 +136,17 @@ test('colour the track by elevation or speed, with an adjustable range', T, asyn
   await page.locator('.geo-colour .auto').click();
   await until(async () => JSON.stringify(await bins()) === '["2","3"]', 'auto range');
 
+  // Another palette, and reversed; both remembered per measure.
+  const VIRIDIS = ['#482475', '#355f8d', '#21918c', '#44bf70', '#bddf26'];
+  const palette = page.locator('.geo-colour select.palette');
+  assert.equal(await palette.inputValue(), 'blue');
+  await palette.selectOption('viridis');
+  await until(async () => (await page.locator('.geo-map path.geo-bin-3').getAttribute('stroke')) === VIRIDIS[3], 'viridis');
+  assert.equal(await page.locator('.geo-colour .swatch').first().evaluate((s) => getComputedStyle(s).backgroundColor), 'rgb(72, 36, 117)');
+  await page.locator('.geo-colour .reverse').click();
+  await until(async () => (await page.locator('.geo-map path.geo-bin-3').getAttribute('stroke')) === VIRIDIS[1], 'reversed');
+  assert.equal(await page.locator('.geo-colour .reverse').getAttribute('aria-pressed'), 'true');
+
   // Speed, in the orange ramp and km/h.
   await select.selectOption('speed');
   await until(async () => (await page.locator('.geo-colour .unit').innerText()) === 'km/h', 'speed legend');
@@ -146,7 +157,12 @@ test('colour the track by elevation or speed, with an adjustable range', T, asyn
   // The choice is remembered for the next map.
   const again = await openPage(context, origin, drive, { state: openState(id) });
   await again.locator('.geo-map path.geo-run').first().waitFor({ state: 'attached' });
-  assert.equal(await again.locator('.geo-colour select').inputValue(), 'speed');
+  assert.equal(await again.locator('.geo-colour select.mode').inputValue(), 'speed');
+  // Speed kept its own palette (orange, not reversed) while elevation remembers viridis, reversed.
+  assert.equal(await again.locator('.geo-colour select.palette').inputValue(), 'orange');
+  await again.locator('.geo-colour select.mode').selectOption('ele');
+  assert.equal(await again.locator('.geo-colour select.palette').inputValue(), 'viridis');
+  assert.equal(await again.locator('.geo-colour .reverse').getAttribute('aria-pressed'), 'true');
   clean(page);
   clean(again);
   await context.close();
