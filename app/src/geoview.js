@@ -13,7 +13,8 @@ import { gpx, kml } from '@tmcw/togeojson';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
   extractLines, countPoints, trackStats, trackSeries, autoRange, binOf, colourRuns, chartPoints,
-  nearestIndex, PALETTES, DEFAULT_PALETTE, paletteColors, formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
+  nearestIndex, PALETTES, DEFAULT_PALETTE, paletteColors, formatDuration, formatClock,
+  UNITS, unitSystem,
 } from './geo.js';
 import { sanitizeRich } from './safehtml.js';
 import { el } from './ui.js';
@@ -78,7 +79,7 @@ function lineStyle(feature) {
 }
 
 /** Popup for a feature: name as text, description as cleaned HTML, plus time and elevation. */
-function popupFor(feature) {
+function popupFor(feature, fmt) {
   const p = feature.properties || {};
   const name = typeof p.name === 'string' ? p.name.trim() : '';
   const rawDesc = typeof p.description === 'string' ? p.description : (p.description?.value ?? p.desc ?? '');
@@ -86,7 +87,7 @@ function popupFor(feature) {
   const details = [];
   if (typeof p.time === 'string') details.push(p.time.replace('T', ' ').replace(/\.\d+Z$|Z$/, ' UTC'));
   const coords = feature.geometry?.type === 'Point' ? feature.geometry.coordinates : null;
-  if (coords && Number.isFinite(coords[2])) details.push(formatMeters(coords[2]));
+  if (coords && Number.isFinite(coords[2])) details.push(fmt.elevation(coords[2]));
   if (!name && !desc && !details.length) return null;
   const box = el('div', { class: 'geo-popup' });
   if (name) box.append(el('strong', { text: name }));
@@ -106,24 +107,24 @@ const svg = (tag, attrs = {}) => {
   return node;
 };
 
-// The two measures, each with its own colour: blue for elevation, orange for speed, in the
-// charts and on the map alike.
+// The two measures. Units come from the unit system (geo.js): elevation in m or ft, speed in
+// km/h, mph or kn; the colour range is edited in those units.
 const METRICS = {
-  ele: { label: 'Elevation', unit: 'm', step: 10, format: formatMeters, digits: 0 },
-  speed: { label: 'Speed', unit: 'km/h', step: 0.5, format: formatKmh, digits: 1 },
+  ele: { label: 'Elevation', step: 10, digits: 0 },
+  speed: { label: 'Speed', step: 0.5, digits: 1 },
 };
 
-function statsChips(geojson, lines) {
+function statsChips(geojson, lines, fmt) {
   const s = trackStats(lines);
   const chips = [];
   const chip = (label, value) => chips.push(el('span', { class: 'chip' }, el('span', { text: label }), ' ', el('b', { text: value })));
-  if (lines.length) chip('Distance', formatDistance(s.distance));
+  if (lines.length) chip('Distance', fmt.distance(s.distance));
   if (s.duration) chip('Time', formatDuration(s.duration));
   if (s.moving) chip('Moving', formatDuration(s.moving));
-  if (s.moving && s.distance) chip('Speed', formatSpeed(s.distance, s.moving));
+  if (s.moving && s.distance) chip('Speed', fmt.averageSpeed(s.distance, s.moving));
   if (s.ascent !== null && lines.length) {
-    chip('Climb', `↑ ${formatMeters(s.ascent)} ↓ ${formatMeters(s.descent)}`);
-    chip('Elevation', `${formatMeters(s.minEle)} – ${formatMeters(s.maxEle)}`);
+    chip('Climb', `↑ ${fmt.elevation(s.ascent)} ↓ ${fmt.elevation(s.descent)}`);
+    chip('Elevation', `${fmt.elevation(s.minEle)} – ${fmt.elevation(s.maxEle)}`);
   }
   const points = countPoints(geojson);
   if (points) chip(points === 1 ? 'Place' : 'Places', String(points));
@@ -171,7 +172,7 @@ function colourControl({ onMode, onRange, onAuto, onPalette, onReverse }) {
   const Control = L.Control.extend({ onAdd: () => box });
   return {
     control: new Control({ position: 'topright' }),
-    update({ mode, available, range, colors, paletteName, reversed }) {
+    update({ mode, available, range, colors, paletteName, reversed, unitLabel }) {
       for (const option of select.options) option.disabled = option.value !== 'plain' && !available[option.value];
       select.value = mode;
       legend.hidden = mode === 'plain' || !range;
@@ -187,13 +188,13 @@ function colourControl({ onMode, onRange, onAuto, onPalette, onReverse }) {
       max.step = String(metric.step);
       min.removeAttribute('aria-invalid');
       max.removeAttribute('aria-invalid');
-      unit.textContent = metric.unit;
+      unit.textContent = unitLabel;
       const width = (hi - lo) / BINS;
       swatches.forEach((s, i) => {
         s.style.backgroundColor = colors[i];
         const from = i === 0 ? `below ${(lo + width).toFixed(metric.digits)}` : null;
         const to = i === BINS - 1 ? `${(lo + width * i).toFixed(metric.digits)} and above` : null;
-        s.title = `${from || to || `${(lo + width * i).toFixed(metric.digits)}–${(lo + width * (i + 1)).toFixed(metric.digits)}`} ${metric.unit}`;
+        s.title = `${from || to || `${(lo + width * i).toFixed(metric.digits)}–${(lo + width * (i + 1)).toFixed(metric.digits)}`} ${unitLabel}`;
       });
     },
   };
@@ -213,12 +214,59 @@ export function createGeoView(container, { prefs } = {}) {
   const charts = el('div', { class: 'geo-charts', hidden: true });
   container.replaceChildren(stats, error, mapBox, charts);
 
+  // Units: distance, speed and elevation, each chosen separately and remembered.
+  const readUnits = () => ({
+    distance: pref.get('geo.units.distance'),
+    speed: pref.get('geo.units.speed'),
+    elevation: pref.get('geo.units.elevation'),
+  });
+  let fmt = unitSystem(readUnits());
+  const unitsButton = el('button', { type: 'button', class: 'units-btn', 'aria-haspopup': 'true', 'aria-expanded': 'false', title: 'Units' });
+  const unitSelects = {};
+  const unitsPanel = el('div', { class: 'geo-units', hidden: true }, Object.entries({ distance: 'Distance', speed: 'Speed', elevation: 'Elevation' }).map(([kind, label]) => {
+    const select = el('select', { 'data-kind': kind }, Object.entries(UNITS[kind]).map(([value, text]) => el('option', { value, text })));
+    select.addEventListener('change', () => {
+      pref.set(`geo.units.${kind}`, select.value);
+      fmt = unitSystem(readUnits());
+      // Ranges typed in the old units would mean something else now.
+      userRange.ele = null;
+      userRange.speed = null;
+      if (geojson) render();
+    });
+    unitSelects[kind] = select;
+    return el('label', {}, el('span', { text: label }), select);
+  }));
+  const unitsBox = el('div', { class: 'units' }, unitsButton, unitsPanel);
+  const closeUnits = () => {
+    unitsPanel.hidden = true;
+    unitsButton.setAttribute('aria-expanded', 'false');
+  };
+  unitsButton.addEventListener('click', (e) => {
+    e.stopPropagation();
+    unitsPanel.hidden = !unitsPanel.hidden;
+    unitsButton.setAttribute('aria-expanded', String(!unitsPanel.hidden));
+  });
+  document.addEventListener('click', (e) => { if (!unitsBox.contains(e.target)) closeUnits(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeUnits(); });
+
   const map = L.map(mapBox, { zoomControl: true, worldCopyJump: true });
   map.attributionControl.setPrefix(false);
   // Places, start/end and the hover marker live in their own pane above the tracks, so they
   // stay on top whatever order Leaflet draws in.
   map.createPane('geo-top').style.zIndex = 450;
-  L.control.scale({ imperial: false }).addTo(map);
+  // Leaflet's scale bar knows metric and imperial (mi/ft); nautical miles fall back to metric.
+  // Replaced only when its units change: a scale bar removed before the map has loaded would
+  // still run its deferred first update, on a map it no longer has.
+  let scale = null;
+  let scaleImperial = null;
+  const drawScale = () => {
+    const imperial = fmt.units.distance === 'mi';
+    if (imperial === scaleImperial) return;
+    scaleImperial = imperial;
+    scale?.remove();
+    scale = L.control.scale({ metric: !imperial, imperial }).addTo(map);
+  };
+  drawScale();
   mapBox.append(note);
 
   // Tiles, and the plain-background fallback when OpenStreetMap doesn't answer.
@@ -271,7 +319,11 @@ export function createGeoView(container, { prefs } = {}) {
   const paletteOf = (metric) => pref.get(`geo.palette.${metric}`, DEFAULT_PALETTE[metric]);
   const reversedOf = (metric) => pref.get(`geo.reverse.${metric}`, false) === true;
   const available = { ele: false, speed: false };
-  const rangeFor = (metric) => userRange[metric] || autoRange(series, metric);
+  const factorOf = (metric) => (metric === 'ele' ? fmt.eleFactor : fmt.speedFactor);
+  const unitOf = (metric) => (metric === 'ele' ? fmt.eleUnit : fmt.speedUnit);
+  const formatOf = (metric) => (metric === 'ele' ? fmt.elevation : fmt.speed);
+  // Ranges are in the units on screen.
+  const rangeFor = (metric) => userRange[metric] || autoRange(series, metric, factorOf(metric));
 
   const colours = colourControl({
     onMode(value) {
@@ -310,7 +362,7 @@ export function createGeoView(container, { prefs } = {}) {
   };
 
   function bindPopups(feature, layer) {
-    const content = popupFor(feature);
+    const content = popupFor(feature, fmt);
     if (content) layer.bindPopup(content, { maxWidth: 320 });
   }
 
@@ -332,7 +384,7 @@ export function createGeoView(container, { prefs } = {}) {
         L.polyline(pts.map((p) => [p.lat, p.lon]), { renderer, color: '#1f2937', weight: 8, opacity: 0.4, interactive: false, className: 'geo-casing' }).addTo(lines);
       }
       for (const pts of series) {
-        for (const run of colourRuns(pts, active, range, BINS)) {
+        for (const run of colourRuns(pts, active, range, BINS, factorOf(active))) {
           L.polyline(run.coords, {
             renderer,
             color: run.bin < 0 ? '#9ca3af' : colors[run.bin],
@@ -345,7 +397,7 @@ export function createGeoView(container, { prefs } = {}) {
       }
     }
     lines.addTo(map);
-    colours.update({ mode: active, available, range, colors, paletteName: range ? paletteOf(active) : null, reversed: range ? reversedOf(active) : false });
+    colours.update({ mode: active, available, range, colors, paletteName: range ? paletteOf(active) : null, reversed: range ? reversedOf(active) : false, unitLabel: range ? unitOf(active) : '' });
   }
 
   /** Elevation and speed charts, stacked, sharing one x axis (distance or time). */
@@ -390,7 +442,7 @@ export function createGeoView(container, { prefs } = {}) {
       const value = el('b', { class: 'value' });
       const head = el('div', { class: 'head' },
         el('span', { class: 'title', text: METRICS[m].label }),
-        el('span', { class: 'range', text: `${METRICS[m].format(lo)} – ${METRICS[m].format(lo + span)}` }),
+        el('span', { class: 'range', text: `${formatOf(m)(lo)} – ${formatOf(m)(lo + span)}` }),
         value);
       charts.append(el('div', { class: `geo-chart ${m}` }, head, plot));
       return { m, pts, cursor, value, plot };
@@ -398,7 +450,7 @@ export function createGeoView(container, { prefs } = {}) {
 
     // The x axis: ends, the shared readout, and the Distance / Time switch.
     const withDate = xKey === 't' && spanX > 20 * 3600 * 1000;
-    const xLabel = (x) => (xKey === 't' ? formatClock(x, { withDate }) : formatDistance(x));
+    const xLabel = (x) => (xKey === 't' ? formatClock(x, { withDate }) : fmt.distance(x));
     const readout = el('span', { class: 'readout' });
     const axis = el('div', { class: 'geo-xaxis' }, el('span', { text: xLabel(x0) }), readout, el('span', { text: xLabel(x1) }));
     if (hasTime) {
@@ -425,9 +477,9 @@ export function createGeoView(container, { prefs } = {}) {
         row.cursor.setAttribute('x1', xs(p[xKey]));
         row.cursor.setAttribute('x2', xs(p[xKey]));
         row.cursor.setAttribute('visibility', 'visible');
-        row.value.textContent = METRICS[row.m].format(q[row.m]);
+        row.value.textContent = formatOf(row.m)(q[row.m]);
       }
-      const parts = [formatDistance(p.d)];
+      const parts = [fmt.distance(p.d)];
       if (Number.isFinite(p.t)) parts.push(formatClock(p.t, { withDate }));
       readout.textContent = parts.join(' · ');
       onHover(p);
@@ -457,10 +509,9 @@ export function createGeoView(container, { prefs } = {}) {
     fitted = true;
   }
 
-  return {
-    show(data) {
-      error.hidden = true;
-      geojson = data;
+  /** Draw geojson (already parsed) with the current units, keeping the map where it is. */
+  function render() {
+    {
       const extracted = extractLines(geojson);
       series = trackSeries(extracted);
       const points = extracted.reduce((n, l) => n + l.coords.length, 0);
@@ -490,12 +541,23 @@ export function createGeoView(container, { prefs } = {}) {
       bounds = L.latLngBounds([]);
       if (others.getLayers().length) bounds.extend(others.getBounds());
       for (const pts of series) for (const p of pts) bounds.extend([p.lat, p.lon]);
-      const chips = statsChips(geojson, extracted);
-      stats.replaceChildren(...(chips.length ? chips : [el('span', { class: 'chip', text: 'No tracks or places in this file.' })]));
+      const chips = statsChips(geojson, extracted, fmt);
+      stats.replaceChildren(...(chips.length ? chips : [el('span', { class: 'chip', text: 'No tracks or places in this file.' })]), unitsBox);
+      unitsButton.textContent = `Units: ${fmt.summary()}`;
+      for (const [kind, select] of Object.entries(unitSelects)) select.value = fmt.units[kind];
+      drawScale();
       drawCharts();
       map.invalidateSize();
       if (!fitted) fit();
       if (!bounds.isValid() && !fitted) map.setView([20, 0], 2);
+    }
+  }
+
+  return {
+    show(data) {
+      error.hidden = true;
+      geojson = data;
+      render();
     },
     showError(text) {
       error.textContent = text;

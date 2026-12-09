@@ -280,6 +280,25 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-to
   background: var(--bg-soft);
 }
 .geo-stats .chip > span { color: var(--muted); }
+.geo-stats { position: relative; align-items: center; }
+.geo-stats .units { margin-left: auto; }
+.geo-stats .units-btn { min-height: 26px; font-size: 12px; padding: 0 8px; }
+.geo-units {
+  position: absolute;
+  right: 8px;
+  top: calc(100% + 4px);
+  z-index: 1100;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.geo-units label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.geo-units select { min-height: 30px; font-size: 13px; }
 .geo-stats .chip b { font-weight: 600; white-space: nowrap; }
 .geo-error { flex: none; padding: 8px 12px; color: var(--error); background: var(--error-bg); border-bottom: 1px solid var(--error-border); }
 /* Its own stacking context, so Leaflet's z-indexes stay inside the map. */
@@ -350,7 +369,7 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-to
 .geo-colour .reverse { min-height: 26px; font-size: 14px; padding: 0 6px; }
 .geo-colour .reverse[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .geo-colour .legend { display: flex; align-items: center; gap: 4px; }
-.geo-colour input { width: 62px; min-height: 26px; padding: 2px 4px; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.geo-colour input { width: 68px; min-height: 26px; padding: 2px 4px; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
 .geo-colour input[aria-invalid="true"] { border-color: var(--error); }
 .geo-colour .swatches { display: inline-flex; gap: 2px; }
 .geo-colour .swatch { width: 16px; height: 12px; border-radius: 2px; }
@@ -359,6 +378,6 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-to
 
 @media (max-width: 760px) {
   .geo-chart svg { height: 40px; }
-  .geo-colour input { width: 52px; }
+  .geo-colour input { width: 62px; }
   .geo-colour .swatch { width: 10px; }
 }

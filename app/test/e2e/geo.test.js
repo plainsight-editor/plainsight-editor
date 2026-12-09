@@ -168,6 +168,49 @@ test('colour the track by elevation or speed, with an adjustable range', T, asyn
   await context.close();
 });
 
+test('units: statute miles, mph and feet; nautical miles and knots', T, async () => {
+  const id = 'fileGpxUnitsAAA1';
+  const { context, drive, page } = await openAndSignIn([{ id, name: 'walk.gpx', bytes: GPX }]);
+  await until(async () => /Distance\s+2\.2 km/.test(await statsText(page)), 'metric stats');
+  assert.equal(await page.locator('.units-btn').innerText(), 'Units: km · km/h · m');
+  const choose = async (kind, value) => {
+    if (await page.locator('.geo-units').isHidden()) await page.locator('.units-btn').click();
+    await page.locator(`.geo-units select[data-kind="${kind}"]`).selectOption(value);
+  };
+  await choose('distance', 'mi');
+  await choose('speed', 'mph');
+  await choose('elevation', 'ft');
+  // 2224 m, 16.7 km/h moving average, 500-520 m, climb 20 m / descent 10 m.
+  await until(async () => /Distance\s+1\.4 mi/.test(await statsText(page)), 'miles');
+  const stats = await statsText(page);
+  assert.match(stats, /Speed\s+10\.4 mph/);
+  assert.match(stats, /Climb\s+↑ 66 ft ↓ 33 ft/);
+  assert.match(stats, /Elevation\s+1\u202f640 ft – 1\u202f706 ft/);
+  assert.equal(await page.locator('.units-btn').innerText(), 'Units: mi · mph · ft');
+  assert.match(await page.locator('.geo-chart.ele .range').innerText(), / ft – .* ft$/);
+  assert.match(await page.locator('.geo-chart.speed .range').innerText(), / mph – .* mph$/);
+  assert.match(await page.locator('.geo-xaxis > span:nth-child(3)').innerText(), /^1\.4 mi$/);
+  assert.match(await page.locator('.leaflet-control-scale').innerText(), /(mi|ft)/);
+  // The colour range is in feet too, and binning follows it.
+  await page.keyboard.press('Escape');
+  await page.locator('.geo-colour select.mode').selectOption('ele');
+  assert.equal(await page.locator('.geo-colour .unit').innerText(), 'ft');
+  assert.equal(await page.locator('.geo-colour .range-min').inputValue(), '1640');
+  assert.equal(await page.locator('.geo-colour .range-max').inputValue(), '1710');
+  // Nautical miles and knots.
+  await choose('distance', 'nm');
+  await choose('speed', 'kn');
+  await until(async () => /Distance\s+1\.2 NM/.test(await statsText(page)), 'nautical miles');
+  assert.match(await statsText(page), /Speed\s+9\.0 kn/);
+  // Remembered for the next map.
+  const again = await openPage(context, origin, drive, { state: openState(id) });
+  await until(async () => /Distance\s+1\.2 NM/.test(await again.locator('.geo-stats').innerText()), 'remembered');
+  assert.equal(await again.locator('.units-btn').innerText(), 'Units: NM · kn · ft');
+  clean(page);
+  clean(again);
+  await context.close();
+});
+
 test('without OpenStreetMap the track is drawn on a plain background; Retry brings tiles back', T, async () => {
   const id = 'fileGpxNoTiles01';
   const { context, page } = await openAndSignIn([{ id, name: 'walk.gpx', bytes: GPX }], 'walk.gpx', { tiles: 'fail' });

@@ -160,12 +160,13 @@ export function quantile(sorted, q) {
 
 /**
  * Default colour range for a metric ('ele' or 'speed'): elevation from lowest to highest,
- * rounded out to 10 m; speed from the 5th to the 95th percentile, rounded out to 0.5 km/h,
- * so a few GPS spikes don't stretch the scale. null when the track has no such values.
+ * rounded out to 10 units; speed from the 5th to the 95th percentile, rounded out to 0.5,
+ * so a few GPS spikes don't stretch the scale. `factor` converts the stored values (m, km/h)
+ * to the units on screen; the range comes back in those units. null when there are no values.
  */
-export function autoRange(series, metric) {
+export function autoRange(series, metric, factor = 1) {
   const values = [];
-  for (const pts of series) for (const p of pts) if (Number.isFinite(p[metric])) values.push(p[metric]);
+  for (const pts of series) for (const p of pts) if (Number.isFinite(p[metric])) values.push(p[metric] * factor);
   if (!values.length) return null;
   values.sort((a, b) => a - b);
   if (metric === 'speed') {
@@ -189,16 +190,17 @@ export function binOf(value, [lo, hi], bins) {
 
 /**
  * A line cut into runs of consecutive segments in the same colour bin:
- * [{bin, coords: [[lat, lon]…]}]. A segment's value is the mean of its two ends.
+ * [{bin, coords: [[lat, lon]…]}]. A segment's value is the mean of its two ends, times
+ * `factor` (the range is in the units on screen).
  */
-export function colourRuns(pts, metric, range, bins) {
+export function colourRuns(pts, metric, range, bins, factor = 1) {
   const runs = [];
   let run = null;
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1][metric];
     const b = pts[i][metric];
     const v = Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : (Number.isFinite(a) ? a : b);
-    const bin = binOf(v, range, bins);
+    const bin = binOf(v * factor, range, bins);
     if (!run || run.bin !== bin) {
       run = { bin, coords: [[pts[i - 1].lat, pts[i - 1].lon]] };
       runs.push(run);
@@ -275,7 +277,9 @@ export function paletteColors(name, metric, reverse = false) {
   return reverse ? colors.reverse() : colors;
 }
 
-const group = (n) => Math.round(n).toLocaleString('en-US').replace(/,/g, ' ');
+/** Whole number with thin-space thousands separators: 2 310. */
+export const formatNumber = (n) => Math.round(n).toLocaleString('en-US').replace(/,/g, '\u202f');
+const group = formatNumber;
 
 export function formatDistance(m) {
   if (m < 1000) return `${Math.round(m)} m`;
@@ -304,4 +308,54 @@ export function formatClock(ms, { withDate = false, timeZone } = {}) {
   const opts = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone };
   if (withDate) Object.assign(opts, { day: 'numeric', month: 'short' });
   return new Intl.DateTimeFormat('en-GB', opts).format(new Date(ms));
+}
+
+// ---------------------------------------------------------------- units
+
+/** The units offered for each quantity (value → label). */
+export const UNITS = {
+  distance: { km: 'Kilometres (km)', mi: 'Statute miles (mi)', nm: 'Nautical miles (NM)' },
+  speed: { kmh: 'Kilometres per hour (km/h)', mph: 'Miles per hour (mph)', kn: 'Knots (kn)' },
+  elevation: { m: 'Metres (m)', ft: 'Feet (ft)' },
+};
+export const DEFAULT_UNITS = { distance: 'km', speed: 'kmh', elevation: 'm' };
+
+const METRES_PER = { mi: 1609.344, nm: 1852 };
+const FEET_PER_METRE = 1 / 0.3048;
+const KMH_PER = { kmh: 1, mph: 1.609344, kn: 1.852 };
+const SPEED_SYMBOL = { kmh: 'km/h', mph: 'mph', kn: 'kn' };
+const DISTANCE_SYMBOL = { km: 'km', mi: 'mi', nm: 'NM' };
+
+/**
+ * Conversion and formatting for a choice of units. Values go in as stored: distances and
+ * elevations in metres, speeds in km/h. `eleFactor`/`speedFactor` convert those to the
+ * units on screen. Unknown choices fall back to metric.
+ */
+export function unitSystem(choice = {}) {
+  const u = { ...DEFAULT_UNITS };
+  for (const kind of Object.keys(UNITS)) if (UNITS[kind][choice[kind]]) u[kind] = choice[kind];
+  const eleFactor = u.elevation === 'ft' ? FEET_PER_METRE : 1;
+  const speedFactor = 1 / KMH_PER[u.speed];
+  const fixed = (v) => v.toFixed(v < 1 ? 2 : v < 100 ? 1 : 0);
+  const fmt = {
+    units: u,
+    eleFactor,
+    speedFactor,
+    eleUnit: u.elevation,
+    speedUnit: SPEED_SYMBOL[u.speed],
+    distanceUnit: DISTANCE_SYMBOL[u.distance],
+    distance(m) {
+      if (u.distance === 'km') return formatDistance(m);
+      const v = m / METRES_PER[u.distance];
+      // Short distances in feet when the rest is in statute miles.
+      if (u.distance === 'mi' && v < 0.1) return `${group(m * FEET_PER_METRE)} ft`;
+      return `${fixed(v)} ${DISTANCE_SYMBOL[u.distance]}`;
+    },
+    elevation: (m) => `${group(m * eleFactor)} ${u.elevation}`,
+    speed: (kmh) => `${(kmh * speedFactor).toFixed(1)} ${SPEED_SYMBOL[u.speed]}`,
+    averageSpeed: (metres, seconds) => fmt.speed((metres / seconds) * 3.6),
+    /** A short summary such as "km · km/h · m". */
+    summary: () => `${DISTANCE_SYMBOL[u.distance]} · ${SPEED_SYMBOL[u.speed]} · ${u.elevation}`,
+  };
+  return fmt;
 }
