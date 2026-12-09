@@ -30,8 +30,11 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
   under coloured tracks carries it. There are no rainbow palettes, because rainbows show
   bands that aren't in the data. Speed is averaged over 30 s
   windows, so GPS jitter doesn't show as spikes, and its automatic colour range spans the
-  5th to 95th percentile. In Split view the map follows the text as you edit. KMZ (zipped KML,
-  e.g. from Google My Maps) is view-only.
+  5th to 95th percentile. **Units** (end of the stats line) chooses distance (km, statute
+  miles, nautical miles), speed (km/h, mph, knots) and elevation (metres, feet) separately. The
+  choice is remembered and applies to the stats, charts, readouts, colour range, popups and scale
+  bar. Leaflet's scale bar has no nautical miles, so it stays metric for NM. In Split view the map
+  follows the text as you edit. KMZ (zipped KML, e.g. from Google My Maps) is view-only.
 - Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
   several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
   20 MB a file opens view-only, and **Edit anyway** unlocks it (every save of it uploads the

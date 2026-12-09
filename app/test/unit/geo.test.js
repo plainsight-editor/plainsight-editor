@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   haversine, extractLines, countPoints, trackStats, trackSeries, smoothSpeeds, autoRange, binOf,
   colourRuns, chartPoints, nearestIndex, quantile, PALETTES, DEFAULT_PALETTE, paletteColors,
-  formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
+  formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock, unitSystem,
 } from '../../src/geo.js';
 
 const near = (actual, expected, tolerance, what) => assert.ok(Math.abs(actual - expected) <= tolerance, `${what}: ${actual} vs ${expected}`);
@@ -145,4 +145,40 @@ test('formatting', () => {
   assert.equal(formatKmh(4.84), '4.8 km/h');
   assert.equal(formatClock(Date.parse('2026-06-01T08:05:00Z'), { timeZone: 'Europe/Zurich' }), '10:05');
   assert.equal(formatClock(Date.parse('2026-06-01T08:05:00Z'), { timeZone: 'Europe/Zurich', withDate: true }), '1 Jun, 10:05');
+});
+
+test('unitSystem: kilometres, statute miles and nautical miles; km/h, mph and knots; metres and feet', () => {
+  const metric = unitSystem();
+  assert.equal(metric.distance(12345), '12.3 km');
+  assert.equal(metric.speed(10), '10.0 km/h');
+  assert.equal(metric.elevation(2310), '2\u202f310 m');
+  assert.equal(metric.summary(), 'km · km/h · m');
+
+  const us = unitSystem({ distance: 'mi', speed: 'mph', elevation: 'ft' });
+  assert.equal(us.distance(1609.344), '1.0 mi');
+  assert.equal(us.distance(16093.44 * 1.5), '15.0 mi');
+  assert.equal(us.distance(1000), '0.62 mi');
+  assert.equal(us.distance(100), '328 ft', 'short distances in feet');
+  assert.equal(us.speed(16.09344), '10.0 mph');
+  assert.equal(us.elevation(1000), '3\u202f281 ft');
+  assert.equal(us.averageSpeed(1609.344, 360), '10.0 mph');
+
+  const nautical = unitSystem({ distance: 'nm', speed: 'kn', elevation: 'ft' });
+  assert.equal(nautical.distance(1852), '1.0 NM');
+  assert.equal(nautical.distance(926), '0.50 NM');
+  assert.equal(nautical.distance(1852 * 250), '250 NM');
+  assert.equal(nautical.speed(18.52), '10.0 kn');
+  assert.equal(nautical.summary(), 'NM · kn · ft');
+  near(nautical.speedFactor, 1 / 1.852, 1e-12, 'knots');
+  near(us.eleFactor, 3.280839895, 1e-9, 'feet');
+
+  // Unknown choices fall back to metric.
+  assert.deepEqual(unitSystem({ distance: 'furlong', speed: null }).units, { distance: 'km', speed: 'kmh', elevation: 'm' });
+});
+
+test('autoRange and colourRuns work in the units on screen', () => {
+  const series = [[{ ele: 500, lat: 0, lon: 0 }, { ele: 520, lat: 0, lon: 1 }]];
+  assert.deepEqual(autoRange(series, 'ele', 1 / 0.3048), [1640, 1710]);
+  const runs = colourRuns(series[0], 'ele', [1640, 1710], 5, 1 / 0.3048);
+  assert.equal(runs[0].bin, 2, '510 m = 1673 ft: (1673 - 1640) / 14 ft per bin = 2.4, the third bin');
 });
