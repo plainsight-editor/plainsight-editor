@@ -12,17 +12,30 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
   CP866 and Windows-1252, and saves in the same encoding with the same line endings.
   Characters that don't exist in the file's encoding are never silently dropped: saving stops
   and offers UTF-8 instead. **⋯ → Reopen as** fixes a wrong guess.
-- Saving: automatic 2.5 s after typing stops, when the tab goes to the background, and on
-  Ctrl+S. Before each save it checks whether the file changed in Drive since it was opened
-  (another device, another person), and if so asks instead of overwriting.
+- Saving: only when you press **Save** or Ctrl+S. Nothing is saved automatically, and closing
+  the tab with unsaved changes asks first. Before each save it checks whether the file changed
+  in Drive since it was opened (another device, another person), and if so asks instead of
+  overwriting.
 - Maps: GPX, KML and KMZ files open in a **Map** view (Map / Split / Edit). It shows the
-  tracks, routes and places on OpenStreetMap, start and end markers, stats (distance, time, moving time,
-  speed, climb, elevation range) and an elevation profile linked to the map. In Split view the
-  map follows the text as you edit. KMZ (zipped KML, e.g. from Google My Maps) is view-only.
+  tracks, routes and places on OpenStreetMap, start and end markers, and stats: distance, time,
+  moving time, speed, climb and elevation range. Below the map are **elevation and speed charts**,
+  stacked and sharing one axis that switches between **distance and time**. Hovering a chart
+  marks the spot on the map and reads out every value there. **Colour** (top right of the
+  map) colours the track by elevation (blue by default) or speed (orange by default) in five
+  bins. Other palettes are available: green, purple and grey (single hue), plus Viridis,
+  Cividis (colour-blind safe), Magma and Heat. **⇄** reverses a palette, and each measure
+  remembers its own palette. The lowest and highest values can be edited, and **Auto**
+  resets them. The single-hue palettes pass the dataviz ordinal-ramp checks against OSM's land
+  colour. The multi-hue ones have a light end that is faint on the map, so the dark casing
+  under coloured tracks carries it. There are no rainbow palettes, because rainbows show
+  bands that aren't in the data. Speed is averaged over 30 s
+  windows, so GPS jitter doesn't show as spikes, and its automatic colour range spans the
+  5th to 95th percentile. In Split view the map follows the text as you edit. KMZ (zipped KML,
+  e.g. from Google My Maps) is view-only.
 - Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
   several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
-  20 MB a file opens view-only, and **Edit anyway** unlocks it. It is then saved only with
-  Save, because every save uploads the whole file. Saves over 5 MB use Drive's resumable
+  20 MB a file opens view-only, and **Edit anyway** unlocks it (every save of it uploads the
+  whole file). Saves over 5 MB use Drive's resumable
   upload (Drive documents simple uploads for up to 5 MB). Markdown preview is off for such files.
 
 ## How it works

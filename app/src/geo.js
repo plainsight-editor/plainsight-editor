@@ -1,5 +1,5 @@
-// Track maths for the map view: lines out of GeoJSON, distance, climb, time, the elevation
-// profile, and number formatting. Pure functions: the unit tests run them under Node.
+// Track maths for the map view: lines out of GeoJSON, distance, climb, time, speed, chart
+// series, colour bins and number formatting. Pure functions: the unit tests run them under Node.
 
 const EARTH_RADIUS = 6371008.8; // metres, mean radius
 
@@ -106,25 +106,173 @@ export function trackStats(lines, { climbThreshold = 3, movingSpeed = 0.3, maxGa
 }
 
 /**
- * Elevation along the way: [{d: metres from start, ele, lon, lat}] for points with an
- * elevation, thinned to at most `max` points for drawing.
+ * Speed in km/h at each point, from the distance covered over a time window around it
+ * (default 30 s), so GPS jitter between single fixes doesn't show as wild speeds. Points
+ * without a time get null. Sets `speed` on each point.
  */
-export function elevationProfile(lines, max = 1000) {
-  const all = [];
-  let d = 0;
-  for (const { coords } of lines) {
-    for (let i = 0; i < coords.length; i++) {
-      if (i > 0) d += haversine(coords[i - 1], coords[i]);
-      const ele = elevation(coords[i]);
-      if (ele !== null) all.push({ d, ele, lon: coords[i][0], lat: coords[i][1] });
+export function smoothSpeeds(pts, windowSec = 30) {
+  const half = (windowSec * 1000) / 2;
+  let j = 0;
+  let k = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const t = pts[i].t;
+    if (!Number.isFinite(t)) {
+      pts[i].speed = null;
+      continue;
     }
+    if (j > i) j = i;
+    while (j < i && !(pts[j].t >= t - half)) j++;
+    if (k < i) k = i;
+    while (k + 1 < pts.length && pts[k + 1].t <= t + half) k++;
+    let a = j;
+    let b = k;
+    // Sparse tracks (one fix a minute): fall back to the neighbouring fixes.
+    if (a === i && i > 0 && Number.isFinite(pts[i - 1].t)) a = i - 1;
+    if (b === i && i + 1 < pts.length && Number.isFinite(pts[i + 1].t)) b = i + 1;
+    const dt = (pts[b].t - pts[a].t) / 1000;
+    pts[i].speed = dt > 0 ? ((pts[b].d - pts[a].d) / dt) * 3.6 : null;
   }
+}
+
+/**
+ * Each line's points as {lon, lat, ele, t, d, speed}: elevation (m or null), time (ms or NaN),
+ * distance from the start of the first line (m), smoothed speed (km/h or null).
+ */
+export function trackSeries(lines, { speedWindow = 30 } = {}) {
+  let d = 0;
+  return lines.map(({ coords, times }) => {
+    const pts = coords.map((c, i) => {
+      if (i > 0) d += haversine(coords[i - 1], c);
+      return { lon: c[0], lat: c[1], ele: elevation(c), t: times ? Date.parse(times[i]) : NaN, d, speed: null };
+    });
+    smoothSpeeds(pts, speedWindow);
+    return pts;
+  });
+}
+
+export function quantile(sorted, q) {
+  if (!sorted.length) return NaN;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.min(lo + 1, sorted.length - 1);
+  return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+}
+
+/**
+ * Default colour range for a metric ('ele' or 'speed'): elevation from lowest to highest,
+ * rounded out to 10 m; speed from the 5th to the 95th percentile, rounded out to 0.5 km/h,
+ * so a few GPS spikes don't stretch the scale. null when the track has no such values.
+ */
+export function autoRange(series, metric) {
+  const values = [];
+  for (const pts of series) for (const p of pts) if (Number.isFinite(p[metric])) values.push(p[metric]);
+  if (!values.length) return null;
+  values.sort((a, b) => a - b);
+  if (metric === 'speed') {
+    const lo = Math.floor(quantile(values, 0.05) * 2) / 2;
+    let hi = Math.ceil(quantile(values, 0.95) * 2) / 2;
+    if (hi - lo < 1) hi = lo + 1;
+    return [lo, hi];
+  }
+  const lo = Math.floor(values[0] / 10) * 10;
+  let hi = Math.ceil(values[values.length - 1] / 10) * 10;
+  if (hi - lo < 10) hi = lo + 10;
+  return [lo, hi];
+}
+
+/** Which of `bins` equal bins between lo and hi a value falls in; outside values clamp; -1 for none. */
+export function binOf(value, [lo, hi], bins) {
+  if (!Number.isFinite(value)) return -1;
+  const bin = Math.floor(((value - lo) / (hi - lo)) * bins);
+  return Math.min(bins - 1, Math.max(0, bin));
+}
+
+/**
+ * A line cut into runs of consecutive segments in the same colour bin:
+ * [{bin, coords: [[lat, lon]…]}]. A segment's value is the mean of its two ends.
+ */
+export function colourRuns(pts, metric, range, bins) {
+  const runs = [];
+  let run = null;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1][metric];
+    const b = pts[i][metric];
+    const v = Number.isFinite(a) && Number.isFinite(b) ? (a + b) / 2 : (Number.isFinite(a) ? a : b);
+    const bin = binOf(v, range, bins);
+    if (!run || run.bin !== bin) {
+      run = { bin, coords: [[pts[i - 1].lat, pts[i - 1].lon]] };
+      runs.push(run);
+    }
+    run.coords.push([pts[i].lat, pts[i].lon]);
+  }
+  return runs;
+}
+
+/**
+ * Points for a chart, sorted by x ('d' distance or 't' time), keeping only those with both
+ * values, thinned to about `max` while keeping each stretch's lowest and highest point.
+ */
+export function chartPoints(series, xKey, yKey, max = 1200) {
+  const all = [];
+  for (const pts of series) for (const p of pts) if (Number.isFinite(p[xKey]) && Number.isFinite(p[yKey])) all.push(p);
+  if (xKey === 't') all.sort((a, b) => a.t - b.t);
   if (all.length <= max) return all;
-  const step = all.length / max;
-  const out = [];
-  for (let i = 0; i < max; i++) out.push(all[Math.floor(i * step)]);
+  const out = [all[0]];
+  const size = Math.ceil(all.length / (max / 2));
+  for (let s = 1; s < all.length - 1; s += size) {
+    let lo = all[s];
+    let hi = all[s];
+    for (let i = s; i < Math.min(s + size, all.length - 1); i++) {
+      if (all[i][yKey] < lo[yKey]) lo = all[i];
+      if (all[i][yKey] > hi[yKey]) hi = all[i];
+    }
+    if (lo === hi) out.push(lo);
+    else out.push(...(lo[xKey] <= hi[xKey] ? [lo, hi] : [hi, lo]));
+  }
   out.push(all[all.length - 1]);
   return out;
+}
+
+/** Index of the point nearest to x in points sorted by xKey (binary search). */
+export function nearestIndex(points, xKey, x) {
+  let lo = 0;
+  let hi = points.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid][xKey] < x) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(points[lo][xKey] - x) <= Math.abs(points[hi][xKey] - x) ? lo : hi;
+}
+
+/**
+ * Palettes for colouring the track: five colours each, for low → high values.
+ * - Single hue (blue, orange, green, purple, grey): dataviz palette lightness steps 300-700,
+ *   blue being the palette's own sequential ramp and the others the same steps in the hue of
+ *   a categorical slot; validated as ordinal ramps against OSM's land colour (#f2efe9).
+ * - Multi-hue (viridis, cividis, magma, heat): sampled from d3-scale-chromatic 3.1.0
+ *   (viridis/cividis/magma at 0.1…0.9, YlOrRd at 0.3…1). Perceptually ordered, but their
+ *   light end is faint on the light map; the dark casing under coloured tracks carries it.
+ * Defaults: blue for elevation, orange for speed (the chart colours).
+ */
+export const PALETTES = {
+  blue: { label: 'Blue', colors: ['#6da7ec', '#3987e5', '#256abf', '#184f95', '#0d366b'] },
+  orange: { label: 'Orange', colors: ['#e68764', '#d95923', '#b44005', '#8a2e00', '#611e00'] },
+  green: { label: 'Green', colors: ['#71b86b', '#35a030', '#1a8117', '#096207', '#014501'] },
+  purple: { label: 'Purple', colors: ['#9996fa', '#7c6ff6', '#6254ce', '#493da1', '#322874'] },
+  grey: { label: 'Grey', colors: ['#a3a3a3', '#878787', '#6b6b6b', '#505050', '#373737'] },
+  viridis: { label: 'Viridis', colors: ['#482475', '#355f8d', '#21918c', '#44bf70', '#bddf26'] },
+  cividis: { label: 'Cividis (colour-blind safe)', colors: ['#0a326a', '#4d566d', '#7f7c75', '#ada476', '#ead156'] },
+  magma: { label: 'Magma', colors: ['#140e36', '#641a80', '#b73779', '#f7705c', '#fecf92'] },
+  heat: { label: 'Heat', colors: ['#fec965', '#fd923f', '#f54528', '#cb0c22', '#800026'] },
+};
+
+export const DEFAULT_PALETTE = { ele: 'blue', speed: 'orange' };
+
+/** The five colours of a palette for a metric (unknown names fall back to its default). */
+export function paletteColors(name, metric, reverse = false) {
+  const colors = [...(PALETTES[name] || PALETTES[DEFAULT_PALETTE[metric]]).colors];
+  return reverse ? colors.reverse() : colors;
 }
 
 const group = (n) => Math.round(n).toLocaleString('en-US').replace(/,/g, ' ');
@@ -145,6 +293,15 @@ export function formatDuration(s) {
 
 export const formatMeters = (m) => `${group(m)} m`;
 
+export const formatKmh = (kmh) => `${kmh.toFixed(1)} km/h`;
+
 export function formatSpeed(metres, seconds) {
-  return `${((metres / seconds) * 3.6).toFixed(1)} km/h`;
+  return formatKmh((metres / seconds) * 3.6);
+}
+
+/** Clock time in the browser's time zone; with the date when `withDate`. */
+export function formatClock(ms, { withDate = false, timeZone } = {}) {
+  const opts = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone };
+  if (withDate) Object.assign(opts, { day: 'numeric', month: 'short' });
+  return new Intl.DateTimeFormat('en-GB', opts).format(new Date(ms));
 }

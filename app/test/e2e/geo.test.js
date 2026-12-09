@@ -80,16 +80,91 @@ test('a GPX file opens on the map with stats and an elevation profile', T, async
   assert.ok(page.tileRequests.every((r) => r.referer === new URL(origin).origin + '/'), JSON.stringify(page.tileRequests[0]));
   assert.match(await page.locator('.leaflet-control-attribution').innerText(), /OpenStreetMap/);
   assert.equal(await page.locator('.leaflet-control-zoom-in').innerText(), '+');
-  // Hovering the elevation profile marks the spot on the map.
-  const box = await page.locator('.geo-profile svg').boundingBox();
+  // Elevation and speed charts share the x axis; hovering one marks the spot on the map and
+  // reads out every value there.
+  assert.equal(await page.locator('.geo-chart.ele').count(), 1);
+  assert.equal(await page.locator('.geo-chart.speed').count(), 1);
+  const box = await page.locator('.geo-chart.speed svg').boundingBox();
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.locator('.geo-map path.geo-hover').waitFor({ state: 'attached' });
-  assert.match(await page.locator('.geo-profile .readout').innerText(), /km · 5\d\d m/);
+  assert.match(await page.locator('.geo-chart.ele .value').innerText(), /^5\d\d m$/);
+  assert.match(await page.locator('.geo-chart.speed .value').innerText(), /^\d+\.\d km\/h$/);
+  assert.match(await page.locator('.geo-xaxis .readout').innerText(), /^\d\.\d km · \d\d:\d\d$/);
+  assert.match(await page.locator('.geo-chart.speed .range').innerText(), /^0\.0 km\/h – /);
+  // By time instead of distance.
+  assert.match(await page.locator('.geo-xaxis > span').first().innerText(), /^0 m$/);
+  await page.getByRole('button', { name: 'Time' }).click();
+  assert.match(await page.locator('.geo-xaxis > span').first().innerText(), /^\d\d:\d\d$/);
+  assert.equal(await page.getByRole('button', { name: 'Time' }).getAttribute('aria-pressed'), 'true');
   // The waypoint's popup.
   await page.locator('.geo-map path.geo-place').click({ force: true });
   await page.locator('.leaflet-popup-content', { hasText: 'Hut' }).waitFor();
   assert.match(await page.locator('.leaflet-popup-content').innerText(), /Open in summer/);
   clean(page);
+  await context.close();
+});
+
+test('colour the track by elevation or speed, with an adjustable range', T, async () => {
+  const id = 'fileGpxColourAA1';
+  const { context, drive, page } = await openAndSignIn([{ id, name: 'walk.gpx', bytes: GPX }]);
+  await page.locator('.geo-map path.leaflet-interactive').first().waitFor({ state: 'attached' });
+  const select = page.locator('.geo-colour select.mode');
+  assert.equal(await select.inputValue(), 'plain');
+  assert.equal(await page.locator('.geo-colour .legend').isVisible(), false);
+  const bins = async () => (await page.locator('.geo-map path.geo-run').evaluateAll((ps) => ps.map((p) => p.getAttribute('class').match(/geo-bin-(-?\d)/)[1])));
+
+  // Elevation 500 → 520 → 510: segment means 510 and 515 in an automatic 500–520 m range.
+  await select.selectOption('ele');
+  await page.locator('.geo-colour .legend').waitFor();
+  assert.equal(await page.locator('.geo-colour .range-min').inputValue(), '500');
+  assert.equal(await page.locator('.geo-colour .range-max').inputValue(), '520');
+  assert.equal(await page.locator('.geo-colour .unit').innerText(), 'm');
+  assert.deepEqual(await bins(), ['2', '3']);
+  assert.equal(await page.locator('.geo-map path.geo-casing').count(), 1);
+  // The track runs use the blue ramp.
+  assert.equal(await page.locator('.geo-map path.geo-bin-3').getAttribute('stroke'), '#184f95');
+
+  // A narrower range: both segments are now at or above the top, in the last bin.
+  await page.locator('.geo-colour .range-max').fill('510');
+  await page.locator('.geo-colour .range-max').press('Tab');
+  await until(async () => JSON.stringify(await bins()) === '["4"]', 'range applied');
+  // An impossible range (max below min) is flagged and ignored.
+  await page.locator('.geo-colour .range-max').fill('400');
+  await page.locator('.geo-colour .range-max').press('Tab');
+  assert.equal(await page.locator('.geo-colour .range-max').getAttribute('aria-invalid'), 'true');
+  assert.deepEqual(await bins(), ['4']);
+  await page.locator('.geo-colour .auto').click();
+  await until(async () => JSON.stringify(await bins()) === '["2","3"]', 'auto range');
+
+  // Another palette, and reversed; both remembered per measure.
+  const VIRIDIS = ['#482475', '#355f8d', '#21918c', '#44bf70', '#bddf26'];
+  const palette = page.locator('.geo-colour select.palette');
+  assert.equal(await palette.inputValue(), 'blue');
+  await palette.selectOption('viridis');
+  await until(async () => (await page.locator('.geo-map path.geo-bin-3').getAttribute('stroke')) === VIRIDIS[3], 'viridis');
+  assert.equal(await page.locator('.geo-colour .swatch').first().evaluate((s) => getComputedStyle(s).backgroundColor), 'rgb(72, 36, 117)');
+  await page.locator('.geo-colour .reverse').click();
+  await until(async () => (await page.locator('.geo-map path.geo-bin-3').getAttribute('stroke')) === VIRIDIS[1], 'reversed');
+  assert.equal(await page.locator('.geo-colour .reverse').getAttribute('aria-pressed'), 'true');
+
+  // Speed, in the orange ramp and km/h.
+  await select.selectOption('speed');
+  await until(async () => (await page.locator('.geo-colour .unit').innerText()) === 'km/h', 'speed legend');
+  assert.ok((await bins()).length >= 1);
+  const stroke = await page.locator('.geo-map path.geo-run').first().getAttribute('stroke');
+  assert.ok(['#e68764', '#d95923', '#b44005', '#8a2e00', '#611e00'].includes(stroke), stroke);
+
+  // The choice is remembered for the next map.
+  const again = await openPage(context, origin, drive, { state: openState(id) });
+  await again.locator('.geo-map path.geo-run').first().waitFor({ state: 'attached' });
+  assert.equal(await again.locator('.geo-colour select.mode').inputValue(), 'speed');
+  // Speed kept its own palette (orange, not reversed) while elevation remembers viridis, reversed.
+  assert.equal(await again.locator('.geo-colour select.palette').inputValue(), 'orange');
+  await again.locator('.geo-colour select.mode').selectOption('ele');
+  assert.equal(await again.locator('.geo-colour select.palette').inputValue(), 'viridis');
+  assert.equal(await again.locator('.geo-colour .reverse').getAttribute('aria-pressed'), 'true');
+  clean(page);
+  clean(again);
   await context.close();
 });
 
@@ -129,6 +204,10 @@ test('KML: styles are used, and descriptions are cleaned before they are shown',
   const id = 'fileKmlAAAAAAAA1';
   const { context, page } = await openAndSignIn([{ id, name: 'places.kml', mimeType: 'application/vnd.google-earth.kml+xml', bytes: KML }]);
   await page.locator('.geo-map path.leaflet-interactive').first().waitFor({ state: 'attached' });
+  // Without timestamps there is no speed: not offered for colouring, and no speed chart.
+  assert.equal(await page.locator('.geo-colour option[value="speed"]').isDisabled(), true);
+  assert.equal(await page.locator('.geo-chart.speed').count(), 0);
+  assert.equal(await page.locator('.geo-chart.ele').count(), 1);
   // KML colours are aabbggrr: ff0000ff is red.
   assert.equal(await page.locator('.geo-map path.leaflet-interactive[stroke="#ff0000"]').count(), 1);
   const placemark = page.locator('.geo-map path.leaflet-interactive:not([stroke="#ff0000"])').first();
@@ -175,8 +254,9 @@ test('Split view: the map follows the text, and broken XML is reported', T, asyn
   await page.keyboard.insertText('<oops');
   await page.locator('.geo-error', { hasText: 'Not valid XML' }).waitFor();
   assert.match(await statsText(page), /Distance\s+11\.1 km/, 'last good drawing kept');
-  // The edits were saved as usual.
-  await until(() => drive.files.get(id).bytes.toString().endsWith('<oops'), 'autosave');
+  // The edits save as usual (on request).
+  await page.keyboard.press('Control+S');
+  await until(() => drive.files.get(id).bytes.toString().endsWith('<oops'), 'save');
   // Replacing a multi-line selection in a syntax-highlighted document makes Chrome's own
   // editing code try an inline style (seen with any .xml file, map or not); the CSP blocks
   // it and CodeMirror redraws from its own state.

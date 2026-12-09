@@ -22,6 +22,9 @@
   --error-border: #f0a8a8;
   --info-bg: #eef4ff;
   --info-border: #bcd0f5;
+  /* Chart series (dataviz palette slots 1 and 2): elevation blue, speed orange. */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --bar-h: 52px;
@@ -48,6 +51,8 @@
     --error-border: #7a3434;
     --info-bg: #18233a;
     --info-border: #2f4a7a;
+    --series-1: #3987e5;
+    --series-2: #d95926;
     color-scheme: dark;
   }
 }
@@ -307,13 +312,53 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 10px; margin-to
 .geo-popup .geo-desc { max-height: 240px; overflow-y: auto; }
 .geo-popup .geo-desc img { max-width: 100%; }
 .geo-popup .geo-meta { color: #6b7280; margin-top: 4px; font-size: 12px; }
-.geo-profile { flex: none; height: 120px; position: relative; border-top: 1px solid var(--border); background: var(--bg); }
-.geo-profile svg { width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
-.geo-profile .area { fill: var(--sel); }
-.geo-profile .line { fill: none; stroke: var(--accent); stroke-width: 2; }
-.geo-profile .cursor { stroke: var(--fg); stroke-width: 1; }
-.geo-profile .lbl, .geo-profile .readout { position: absolute; font-size: 12px; color: var(--muted); pointer-events: none; }
-.geo-profile .lbl.top { top: 4px; left: 8px; }
-.geo-profile .lbl.bottom { bottom: 4px; left: 8px; }
-.geo-profile .lbl.right { bottom: 4px; right: 8px; }
-.geo-profile .readout { top: 4px; right: 8px; color: var(--fg); font-weight: 600; }
+/* Elevation and speed charts under the map: small multiples sharing the x axis. */
+.geo-charts { flex: none; border-top: 1px solid var(--border); background: var(--bg); padding: 4px 10px 6px; }
+.geo-chart .head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 16px; }
+.geo-chart .title { color: var(--fg); font-weight: 600; }
+.geo-chart .range { color: var(--muted); }
+.geo-chart .value { margin-left: auto; color: var(--fg); font-weight: 600; }
+.geo-chart svg { width: 100%; height: 52px; display: block; touch-action: none; cursor: crosshair; }
+.geo-chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.geo-chart.ele .line { stroke: var(--series-1); }
+.geo-chart.ele .area { fill: var(--series-1); fill-opacity: 0.14; }
+.geo-chart.speed .line { stroke: var(--series-2); }
+.geo-chart .cursor { stroke: var(--fg); stroke-width: 1; }
+.geo-xaxis { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); padding-top: 2px; }
+.geo-xaxis .readout { flex: 1; text-align: center; color: var(--fg); font-weight: 600; }
+.seg.small button { min-height: 24px; font-size: 12px; padding: 0 8px; }
+.seg.small button:first-child { border-radius: 6px 0 0 6px; }
+.seg.small button:last-child { border-radius: 0 6px 6px 0; }
+.seg.small button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+
+/* The "Colour" control on the map. */
+.geo-colour {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+  font-size: 13px;
+}
+.geo-colour .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.geo-colour label { display: flex; align-items: center; gap: 6px; }
+.geo-colour select { min-height: 28px; font-size: 13px; padding: 2px 6px; max-width: 150px; }
+.geo-colour .reverse { min-height: 26px; font-size: 14px; padding: 0 6px; }
+.geo-colour .reverse[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.geo-colour .legend { display: flex; align-items: center; gap: 4px; }
+.geo-colour input { width: 62px; min-height: 26px; padding: 2px 4px; font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.geo-colour input[aria-invalid="true"] { border-color: var(--error); }
+.geo-colour .swatches { display: inline-flex; gap: 2px; }
+.geo-colour .swatch { width: 16px; height: 12px; border-radius: 2px; }
+.geo-colour .unit { color: var(--muted); font-size: 12px; }
+.geo-colour .auto { min-height: 26px; font-size: 12px; padding: 0 6px; }
+
+@media (max-width: 760px) {
+  .geo-chart svg { height: 40px; }
+  .geo-colour input { width: 52px; }
+  .geo-colour .swatch { width: 10px; }
+}
