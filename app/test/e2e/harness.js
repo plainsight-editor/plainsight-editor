@@ -18,6 +18,8 @@ import { chromium } from 'playwright';
 const APP = path.resolve(import.meta.dirname, '../..');
 const OUT = path.join(APP, 'dist-test');
 export const CLIENT_ID = '1234567890-testclient.apps.googleusercontent.com';
+// GitHub Pages serves the project site under the repo name; the tests do the same.
+export const BASE = '/plainsight-editor/';
 
 export function build() {
   execFileSync(process.execPath, ['build.mjs'], {
@@ -29,7 +31,7 @@ export function build() {
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8' };
 
-/** Static file server like GitHub Pages; `/frame.html` is an extra page that frames the app. */
+/** Static file server like GitHub Pages (site under BASE); `/__frame` frames the app. */
 export function serve() {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -38,8 +40,12 @@ export function serve() {
       res.end(`<!doctype html><iframe id="f" src="${url.searchParams.get('src')}" width="800" height="600"></iframe>`);
       return;
     }
-    const rel = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
-    const file = path.join(OUT, path.normalize(rel));
+    if (!url.pathname.startsWith(BASE)) {
+      res.writeHead(404).end('not found');
+      return;
+    }
+    const sub = decodeURIComponent(url.pathname.slice(BASE.length - 1));
+    const file = path.join(OUT, path.normalize(sub === '/' ? '/index.html' : sub));
     if (!file.startsWith(OUT + path.sep) || !existsSync(file)) {
       res.writeHead(404).end('not found');
       return;
@@ -204,7 +210,7 @@ export async function openPage(context, origin, drive, { state, gisMode } = {}) 
   await page.route('https://accounts.google.com/gsi/client', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: FAKE_GIS }));
   await page.route('https://www.googleapis.com/**', (r) => drive.handle(r));
   const query = state ? `?state=${encodeURIComponent(JSON.stringify(state))}` : '';
-  await page.goto(`${origin}/${query}`);
+  await page.goto(`${origin}${BASE}${query}`);
   return page;
 }
 

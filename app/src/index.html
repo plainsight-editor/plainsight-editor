@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- GitHub Pages can't send security headers, so the policy is set here; build.mjs fills it in. -->
+<!-- GitHub Pages can't send security headers, so the policy is set here; build.mjs fills it in.
+     All paths are relative: the site is served from /plainsight-editor/. -->
 <meta http-equiv="Content-Security-Policy" content="%CSP%">
 <meta name="referrer" content="strict-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -10,14 +11,14 @@
 <meta name="robots" content="noindex, nofollow">
 <meta name="description" content="Plainsight: a plain-text editor for Google Drive.">
 <title>Plainsight</title>
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="%CSS%">
 <script src="https://accounts.google.com/gsi/client" async></script>
 <script type="module" src="%JS%"></script>
 </head>
 <body>
 <header class="bar">
-  <img class="logo" src="/icon.svg" alt="Plainsight" width="28" height="28">
+  <img class="logo" src="icon.svg" alt="Plainsight" width="28" height="28">
   <div class="file" id="bar-file" hidden>
     <button type="button" id="file-name" class="file-name" title="Rename"></button>
     <span id="status" class="status" role="status" aria-live="polite"></span>
@@ -55,7 +56,7 @@
 
 <main>
   <section id="landing" class="page landing" data-page hidden>
-    <h1><img src="/icon.svg" alt="" width="40" height="40"> Plainsight</h1>
+    <h1><img src="icon.svg" alt="" width="40" height="40"> Plainsight</h1>
     <p class="lead">A plain-text editor for Google Drive. Open <code>.txt</code>, <code>.md</code> and other text
       files from Drive's <b>Open with</b> menu, edit them, and they are saved back to the same file.</p>
     <ol>
@@ -75,8 +76,8 @@
       <li>To remove it: Google Drive → Settings → Manage apps → Plainsight → Options → Disconnect from Drive.</li>
     </ul>
     <p class="note">
-      <a href="https://github.com/plainsight-editor/plainsight-editor.github.io" target="_blank" rel="noopener noreferrer">Source code</a>
-      · <a href="/third-party-licenses.txt" target="_blank" rel="noopener noreferrer">Licenses</a>
+      <a href="https://github.com/plainsight-editor/plainsight-editor" target="_blank" rel="noopener noreferrer">Source code</a>
+      · <a href="third-party-licenses.txt" target="_blank" rel="noopener noreferrer">Licenses</a>
     </p>
   </section>
 

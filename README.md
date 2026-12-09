@@ -4,7 +4,7 @@ A plain-text editor for Google Drive. Open `.txt`, `.md` and other text files fr
 **Open with** menu, edit them, and they are saved back to the same file. Drive's **New**
 menu can create a new text file in the current folder.
 
-Live at <https://plainsight-editor.github.io>, served by GitHub Pages from this repo.
+Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitHub Pages from this repo.
 
 - Editor: [CodeMirror 6](https://codemirror.net/), with syntax highlighting chosen by file
   name, search (Ctrl+F), and an Edit / Split / Preview view for Markdown.
@@ -22,7 +22,7 @@ There is no server. GitHub Pages hands out static files; everything else happens
 browser:
 
 ```
- Drive "Open with"  ──redirect──►  plainsight-editor.github.io/?state={"ids":[…],"action":"open"}
+ Drive "Open with"  ──redirect──►  plainsight-editor.github.io/plainsight-editor/?state={"ids":[…],"action":"open"}
                                       │  (static page, no backend)
                                       │ Google sign-in pop-up (Google Identity Services)
                                       ▼
@@ -49,7 +49,9 @@ so it is locked down even though there is nothing on the server to attack:
 
 - **Own origin.** `plainsight-editor.github.io` belongs to a GitHub organisation that serves
   nothing else, so no other site shares its `localStorage` or its registration as the
-  OAuth client's JavaScript origin.
+  OAuth client's JavaScript origin. **Keep it that way:** every Pages site of this
+  organisation's repos is served from that same origin, so don't publish Pages from any
+  other repo here.
 - **Content-Security-Policy** (a `<meta>` tag, since Pages can't send headers; see
   `app/build.mjs`):
   - Scripts may come only from this origin and Google's sign-in library, and no inline script runs.
@@ -80,7 +82,8 @@ Google" button, which Plainsight doesn't use. The CSP blocks them, harmlessly.
 
 ### GitHub
 
-1. The organisation `plainsight-editor` holds the repo `plainsight-editor.github.io`.
+1. The organisation `plainsight-editor` holds the repo `plainsight-editor` (the site is its
+   project page, under `/plainsight-editor/`; every path in the page is relative).
 2. Repo → Settings → Pages → Source: **GitHub Actions**.
 
 ### Google Cloud console (project "Plainsight")
@@ -102,14 +105,14 @@ Google" button, which Plainsight doesn't use. The CSP blocks them, harmlessly.
    | Application name | `Plainsight` |
    | Short description | `Plain-text editor` |
    | Application icons | `app/icons/png/plainsight-*.png` |
-   | Open URL | `https://plainsight-editor.github.io/` |
+   | Open URL | `https://plainsight-editor.github.io/plainsight-editor/` |
    | Default MIME types | `text/plain`, `text/markdown` |
    | Default file extensions | `txt`, `md`, `markdown` |
    | Secondary MIME types | `text/x-markdown`, `text/csv`, `application/json`, `text/xml`, `text/html`, `text/css`, `text/javascript`, `application/x-yaml` |
    | Secondary file extensions | `log`, `csv`, `tsv`, `json`, `yaml`, `yml`, `toml`, `ini`, `conf`, `cfg`, `xml`, `html`, `css`, `js`, `ts`, `py`, `sh`, `srt`, `tex` |
-   | Creating files | ticked, New URL `https://plainsight-editor.github.io/` |
+   | Creating files | ticked, New URL `https://plainsight-editor.github.io/plainsight-editor/` |
 
-5. Open <https://plainsight-editor.github.io>, press **Connect Google Drive** once per Google
+5. Open <https://plainsight-editor.github.io/plainsight-editor/>, press **Connect Google Drive** once per Google
    account. That grants `drive.install`, and Plainsight then appears under Open with (it can
    take a few minutes, and icons up to 24 h).
 

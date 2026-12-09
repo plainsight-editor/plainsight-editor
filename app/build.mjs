@@ -67,7 +67,8 @@ const result = await esbuild.build({
 
 const outputs = Object.entries(result.metafile.outputs);
 const [mainJs, mainOut] = outputs.find(([, o]) => o.entryPoint === 'src/main.js');
-const rel = (p) => `/${path.relative(OUT, p).split(path.sep).join('/')}`;
+// Relative paths: GitHub Pages serves this repo under /plainsight-editor/, not at the root.
+const rel = (p) => path.relative(OUT, p).split(path.sep).join('/');
 
 const html = (await readFile('src/index.html', 'utf8'))
   .replace('%CSP%', CSP)
@@ -75,7 +76,6 @@ const html = (await readFile('src/index.html', 'utf8'))
   .replace('%JS%', rel(mainJs));
 await writeFile(`${OUT}/index.html`, html);
 await copyFile('icons/icon.svg', `${OUT}/icon.svg`);
-await writeFile(`${OUT}/robots.txt`, 'User-agent: *\nDisallow: /\n');
 // GitHub Pages: serve files as they are, no Jekyll processing.
 await writeFile(`${OUT}/.nojekyll`, '');
 

@@ -2,7 +2,7 @@
 // Run: npm run test:e2e   (set CHROMIUM_PATH to use a specific browser binary)
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { build, serve, launch, FakeDrive, openPage, openState } from './harness.js';
+import { build, serve, launch, FakeDrive, openPage, openState, BASE } from './harness.js';
 
 let browser;
 let server;
@@ -269,7 +269,7 @@ test('binary files, Google Docs, broken links and missing files get clear messag
   clean(page, [/status of 404/]);
 
   page = await context.newPage();
-  await page.goto(`${origin}/?state=garbage`);
+  await page.goto(`${origin}${BASE}?state=garbage`);
   await page.getByText('incomplete or damaged').waitFor();
   await context.close();
 });
@@ -314,7 +314,7 @@ test('refuses to show inside a frame on another site', T, async () => {
   const context = await browser.newContext();
   const page = await context.newPage();
   const other = origin.replace('127.0.0.1', 'localhost');
-  await page.goto(`${other}/__frame?src=${encodeURIComponent(`${origin}/`)}`);
+  await page.goto(`${other}/__frame?src=${encodeURIComponent(`${origin}${BASE}`)}`);
   const frame = page.frameLocator('#f');
   await frame.locator('body').waitFor({ state: 'attached' });
   await page.waitForTimeout(500);
@@ -331,7 +331,7 @@ test("Google's real sign-in script works under the page's CSP", { ...T, skip: !!
   const violations = [];
   await page.exposeFunction('__reportCsp', (v) => violations.push(v));
   await page.addInitScript(() => document.addEventListener('securitypolicyviolation', (e) => window.__reportCsp(`${e.violatedDirective} ${e.blockedURI}`)));
-  await page.goto(`${origin}/`);
+  await page.goto(`${origin}${BASE}`);
   await page.waitForFunction(() => !!window.google?.accounts?.oauth2, null, { timeout: 20000 });
   const popup = page.waitForEvent('popup', { timeout: 15000 });
   await page.getByRole('button', { name: 'Connect Google Drive' }).click();
