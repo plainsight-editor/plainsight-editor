@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  decodeFile, detectEncoding, encodeText, applyEol, EncodeError, looksBinary,
+  decodeFile, detectEncoding, encodeText, applyEol, EncodeError, looksBinary, eolCounts,
 } from '../../src/encoding.js';
 
 const RU = 'Съешь же ещё этих мягких французских булок, да выпей чаю.\nВторая строка — «кавычки» и №5.\n';
@@ -141,4 +141,24 @@ test('empty file', () => {
   assert.equal(d.text, '');
   assert.equal(d.encoding, 'utf-8');
   assert.deepEqual(encodeText('', 'utf-8'), new Uint8Array());
+});
+
+test('eolCounts counts each kind of line ending', () => {
+  assert.deepEqual(eolCounts('a\r\nb\nc\rd\r\n'), { crlf: 2, lf: 1, cr: 1 });
+  assert.deepEqual(eolCounts('one\ntwo\n'), { crlf: 0, lf: 2, cr: 0 });
+  assert.deepEqual(eolCounts(''), { crlf: 0, lf: 0, cr: 0 });
+});
+
+test('a 30 MB Windows-1251 CRLF file round-trips byte for byte', () => {
+  const line = 'Строка номер для проверки большого файла, 0123456789\r\n';
+  const chunk = legacyBytes(line, 'windows-1251');
+  const bytes = new Uint8Array(Math.floor((30 * 1024 * 1024) / chunk.length) * chunk.length);
+  for (let i = 0; i < bytes.length; i += chunk.length) bytes.set(chunk, i);
+  const start = Date.now();
+  const d = decodeFile(bytes);
+  assert.equal(d.encoding, 'windows-1251');
+  assert.equal(d.eol, 'crlf');
+  assert.equal(d.mixedEol, false);
+  assert.deepEqual(encodeText(applyEol(d.text, d.eol), d.encoding, { bom: d.bom }), bytes);
+  assert.ok(Date.now() - start < 20000, `took ${Date.now() - start} ms`);
 });
