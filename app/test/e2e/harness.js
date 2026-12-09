@@ -222,16 +222,30 @@ export class FakeDrive {
   }
 }
 
-/** A page wired to the fakes, collecting CSP violations, console errors and dialogs. */
-export async function openPage(context, origin, drive, { state, gisMode } = {}) {
+// A 1×1 PNG standing in for OpenStreetMap tiles.
+const TILE_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+/**
+ * A page wired to the fakes, collecting CSP violations, console errors and dialogs.
+ * `tiles`: 'ok' serves map tiles, 'fail' makes OpenStreetMap unreachable. Tile requests
+ * (with their Referer) are recorded in page.tileRequests; page.tiles switches the mode later.
+ */
+export async function openPage(context, origin, drive, { state, gisMode, tiles = 'ok' } = {}) {
   const page = await context.newPage();
   page.cspViolations = [];
   page.errors = [];
   page.dialogs = [];
+  page.tileRequests = [];
+  page.tiles = tiles;
+  await page.route('https://tile.openstreetmap.org/**', (r) => {
+    page.tileRequests.push({ url: r.request().url(), referer: r.request().headers().referer });
+    if (page.tiles === 'fail') return r.abort('connectionrefused');
+    return r.fulfill({ status: 200, contentType: 'image/png', body: TILE_PNG });
+  });
   await page.exposeFunction('__reportCsp', (v) => page.cspViolations.push(v));
   await page.addInitScript((mode) => {
     if (mode) window.__gisMode = mode;
-    document.addEventListener('securitypolicyviolation', (e) => window.__reportCsp(`${e.violatedDirective} ${e.blockedURI} ${e.sample || ''}`.trim()));
+    document.addEventListener('securitypolicyviolation', (e) => window.__reportCsp(`${e.violatedDirective} ${e.blockedURI} ${e.sample || ''}`.trim() + (window.__debugCsp ? ` @ ${e.sourceFile}:${e.lineNumber}:${e.columnNumber}` : '')));
   }, gisMode || null);
   page.on('pageerror', (e) => page.errors.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') page.errors.push(m.text()); });

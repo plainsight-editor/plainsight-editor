@@ -31,7 +31,8 @@ const CSP = [
   "default-src 'none'",
   "script-src 'self' https://accounts.google.com/gsi/client",
   `style-src 'self' 'nonce-${STYLE_NONCE}' https://accounts.google.com/gsi/style`,
-  "img-src 'self' data:",
+  // Map tiles for GPX/KML come from OpenStreetMap's tile server, and only from there.
+  "img-src 'self' data: https://tile.openstreetmap.org",
   "font-src 'self'",
   'connect-src https://www.googleapis.com https://accounts.google.com/gsi/',
   'frame-src https://accounts.google.com/gsi/',
@@ -40,7 +41,9 @@ const CSP = [
   "form-action 'none'",
   "object-src 'none'",
   "require-trusted-types-for 'script'",
-  'trusted-types dompurify goog#html',
+  // dompurify: sanitized HTML; goog#html: Google's sign-in library; default: cleans the
+  // HTML strings Leaflet writes (safehtml.js); plainsight-xml: parsing GPX/KML as XML only.
+  "trusted-types dompurify goog#html default plainsight-xml",
 ].join('; ');
 
 await rm(OUT, { recursive: true, force: true });
@@ -62,6 +65,9 @@ const result = await esbuild.build({
   },
   legalComments: 'none',
   metafile: true,
+  // Leaflet's stylesheet refers to a few PNGs (layer and marker icons).
+  loader: { '.png': 'file' },
+  assetNames: 'assets/[name]-[hash]',
   logLevel: 'warning',
 });
 

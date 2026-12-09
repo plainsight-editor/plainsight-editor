@@ -15,6 +15,10 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
 - Saving: automatic 2.5 s after typing stops, when the tab goes to the background, and on
   Ctrl+S. Before each save it checks whether the file changed in Drive since it was opened
   (another device, another person), and if so asks instead of overwriting.
+- Maps: GPX, KML and KMZ files open in a **Map** view (Map / Split / Edit). It shows the
+  tracks, routes and places on OpenStreetMap, start and end markers, stats (distance, time, moving time,
+  speed, climb, elevation range) and an elevation profile linked to the map. In Split view the
+  map follows the text as you edit. KMZ (zipped KML, e.g. from Google My Maps) is view-only.
 - Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
   several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
   20 MB a file opens view-only, and **Edit anyway** unlocks it. It is then saved only with
@@ -62,13 +66,25 @@ so it is locked down even though there is nothing on the server to attack:
   - Scripts may come only from this origin and Google's sign-in library, and no inline script runs.
   - Network requests may go only to the Drive API and Google sign-in. Even a bug can't send a file anywhere else.
   - `<style>` elements need the per-build nonce that CodeMirror uses. No plugins, no `<base>`, no form posts.
-  - Images are allowed only from this origin and `data:`, so remote images in a Markdown file don't load and can't be used as tracking pixels.
-- **Trusted Types** are required: `innerHTML` and its relatives refuse plain strings, and the
-  only allowed policy is DOMPurify's. All other UI is built with `textContent`.
+  - Images are allowed only from this origin, `data:` and OpenStreetMap's tile server, so remote images in a Markdown file don't load and can't be used as tracking pixels.
+- **Trusted Types** are required: `innerHTML` and its relatives refuse plain strings. Our own
+  UI is built with `textContent`; untrusted HTML goes through DOMPurify's policy. Two more policies
+  exist only for the map:
+  - `default` runs the HTML strings Leaflet writes itself (zoom buttons, attribution) through DOMPurify;
+  - `plainsight-xml` lets `DOMParser` read GPX/KML as XML, which is inert and never part of the page.
+
+  Script sinks stay blocked.
 - **Markdown preview:** markdown-it with raw HTML off, then DOMPurify (no `style`, forms,
   SVG, iframes). `javascript:` links are dropped, relative links are disarmed, and web links open
   with `noopener noreferrer`. The end-to-end tests feed it script tags, `onerror` handlers and
   `javascript:` links.
+- **Maps:** the only outside host besides Google is `tile.openstreetmap.org`, run by the
+  OpenStreetMap Foundation. It gets the map tiles for the area on screen, so it learns roughly
+  where you look and your IP address. The referrer is just the origin, and the file never
+  leaves the browser. If OSM doesn't answer within 10 s, the track is drawn on a plain
+  background with a Retry button. KML names are shown as text; descriptions (HTML) go through
+  DOMPurify. KMZ unzipping is capped at 200 MB per KML. Leaflet, toGeoJSON and fflate are
+  bundled, not loaded from a CDN.
 - **Clickjacking:** Pages can't send `frame-ancestors`, so the stylesheet hides the page and
   the script reveals it only when it is the top window. Inside a frame it stays invisible
   even with scripts blocked.
@@ -80,8 +96,13 @@ so it is locked down even though there is nothing on the server to attack:
 - **What GitHub sees:** requests for the page, including the Drive file IDs in its URL.
   It never sees file contents or the Google token.
 
-Known, accepted: Google's sign-in library tries to inject styles for its "Sign in with
-Google" button, which Plainsight doesn't use. The CSP blocks them, harmlessly.
+Known, accepted CSP reports. Each one is blocked, and nothing runs:
+- Google's sign-in library tries to inject styles for its "Sign in with Google" button,
+  which Plainsight doesn't use.
+- When a KML description contains an inline event handler (`onerror=…`), Chrome reports it
+  while DOMPurify's inert parser reads it, before DOMPurify strips it.
+- Replacing a multi-line selection in a syntax-highlighted file can make Chrome's own editing
+  code try an inline style. CodeMirror redraws from its own state.
 
 ## Setup (once)
 
@@ -111,8 +132,8 @@ Google" button, which Plainsight doesn't use. The CSP blocks them, harmlessly.
    | Short description | `Plain-text editor` |
    | Application icons | `app/icons/png/plainsight-*.png` |
    | Open URL | `https://plainsight-editor.github.io/plainsight-editor/` |
-   | Default MIME types | `text/plain`, `text/markdown` |
-   | Default file extensions | `txt`, `md`, `markdown` |
+   | Default MIME types | `text/plain`, `text/markdown`, `application/gpx+xml`, `application/vnd.google-earth.kml+xml`, `application/vnd.google-earth.kmz` |
+   | Default file extensions | `txt`, `md`, `markdown`, `gpx`, `kml`, `kmz` |
    | Secondary MIME types | `text/x-markdown`, `text/csv`, `application/json`, `text/xml`, `text/html`, `text/css`, `text/javascript`, `application/x-yaml` |
    | Secondary file extensions | `log`, `csv`, `tsv`, `json`, `yaml`, `yml`, `toml`, `ini`, `conf`, `cfg`, `xml`, `html`, `css`, `js`, `ts`, `py`, `sh`, `srt`, `tex` |
    | Creating files | ticked, New URL `https://plainsight-editor.github.io/plainsight-editor/` |
@@ -149,5 +170,8 @@ Pushing to `main` runs the tests and deploys (`.github/workflows/pages.yml`).
 | `app/src/drive.js` | the Drive API calls (fetch, no Google client library) |
 | `app/src/editor.js` | CodeMirror setup |
 | `app/src/markdown.js` | sanitized Markdown preview (loaded only for Markdown files) |
+| `app/src/safehtml.js` | DOMPurify setup shared by previews and map popups; the Trusted Types default policy |
+| `app/src/geo.js` | track maths: distance, climb, time, elevation profile, formatting |
+| `app/src/geoview.js` | map view: GPX/KML/KMZ parsing, Leaflet, OSM tiles and the fallback, stats, profile |
 | `app/build.mjs` | esbuild bundle, CSP, third-party licence file |
 | `app/icons/` | icon (SVG for the page, PNGs for Google's Drive settings) |
