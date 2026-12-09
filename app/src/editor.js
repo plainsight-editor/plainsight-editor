@@ -110,7 +110,9 @@ export function createEditor(parent, { onChange, onSave }) {
     /** Syntax highlighting from the file name; returns the language name or null. */
     async setLanguage(filename) {
       const request = ++languageRequest;
-      const desc = LanguageDescription.matchFilename(languages, filename || '');
+      // GPX and KML are XML, but CodeMirror's language list doesn't know their extensions.
+      const desc = LanguageDescription.matchFilename(languages, filename || '')
+        || (/\.(gpx|kml)$/i.test(filename || '') ? LanguageDescription.matchLanguageName(languages, 'xml') : null);
       const prose = !desc || desc.name === 'Markdown';
       view.dispatch({ effects: [language.reconfigure([]), inputHints.reconfigure(EditorView.contentAttributes.of(prose ? PROSE : CODE))] });
       if (!desc) return null;

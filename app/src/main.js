@@ -53,7 +53,8 @@ const S = {
   large: false, // over LARGE_BYTES: view-only until "Edit anyway", then saved only by hand
   largeUnlocked: false,
   savingBytes: 0,
-  isMarkdown: false,
+  kind: 'text', // 'text' | 'markdown' | 'geo' (GPX, KML) | 'kmz' (zipped KML, view only)
+  geoView: null,
   gen: 0, // edit counter; savedGen is its value at the last successful save
   savedGen: 0,
   formatDirty: false,
@@ -194,8 +195,15 @@ async function switchAccount() {
 
 // ---------------------------------------------------------------- opening
 
-const isMarkdownFile = (meta) => /\.(md|markdown|mdown|mkdn?|mdwn)$/i.test(meta.name || '')
-  || meta.mimeType === 'text/markdown' || meta.mimeType === 'text/x-markdown';
+const GEO_MIME = ['application/gpx+xml', 'application/vnd.google-earth.kml+xml'];
+
+function fileKind(meta) {
+  const name = meta.name || '';
+  if (/\.kmz$/i.test(name) || meta.mimeType === 'application/vnd.google-earth.kmz') return 'kmz';
+  if (/\.(gpx|kml)$/i.test(name) || GEO_MIME.includes(meta.mimeType)) return 'geo';
+  if (/\.(md|markdown|mdown|mkdn?|mdwn)$/i.test(name) || meta.mimeType === 'text/markdown' || meta.mimeType === 'text/x-markdown') return 'markdown';
+  return 'text';
+}
 
 function driveLink(meta) {
   try {
@@ -252,6 +260,10 @@ async function openFile() {
   S.known = { md5: meta.md5Checksum, rev: meta.headRevisionId };
   S.large = bytes.length > LARGE_BYTES;
   S.largeUnlocked = false;
+  if (fileKind(meta) === 'kmz') {
+    presentKmz();
+    return;
+  }
   const decoded = decodeFile(bytes);
   if (decoded.binary) {
     message('This looks like a binary file', `"${meta.name}" doesn't look like text, and editing it here could damage it.`, [
@@ -276,7 +288,8 @@ function present(decoded, { forceReadOnly = false } = {}) {
   S.formatDirty = false;
   S.conflict = false;
   S.failed = false;
-  S.isMarkdown = isMarkdownFile(S.meta);
+  S.kind = fileKind(S.meta);
+  resetPreview();
 
   editor.load(decoded.text, { readOnly: S.readOnly, wrap: prefs.get('wrap', true) });
   editor.setLanguage(S.meta.name);
@@ -284,7 +297,7 @@ function present(decoded, { forceReadOnly = false } = {}) {
   $('#bar-file').hidden = false;
   $('#tools').hidden = false;
   renderFileName();
-  setMode(prefs.get('mode', 'edit'));
+  setMode(savedMode());
   syncMenu();
   refreshStatus();
 
@@ -301,7 +314,29 @@ function present(decoded, { forceReadOnly = false } = {}) {
     setBanner('eol', { text: `This file mixes line endings. Saving will use ${S.eol.toUpperCase()} throughout.` });
   }
   if (S.req?.more > 0) setBanner('more', { text: `Drive sent ${S.req.more + 1} files; Plainsight opened the first one.` });
-  if (!S.readOnly) editor.focus();
+  if (!S.readOnly && $('#workspace').dataset.mode !== 'preview') editor.focus();
+}
+
+/** KMZ (zipped KML) is binary: map only, nothing to edit. */
+function presentKmz() {
+  S.kind = 'kmz';
+  S.readOnly = true;
+  S.forcedReadOnly = true;
+  S.gen = 0;
+  S.savedGen = 0;
+  S.formatDirty = false;
+  S.conflict = false;
+  S.failed = false;
+  resetPreview();
+  editor.load('', { readOnly: true });
+  showPage('workspace');
+  $('#bar-file').hidden = false;
+  $('#tools').hidden = false;
+  renderFileName();
+  for (const key of ['readonly', 'eol', 'save', 'conflict', 'more', 'large']) clearBanner(key);
+  setMode('preview');
+  syncMenu();
+  refreshStatus();
 }
 
 function showLargeBanner() {
@@ -441,6 +476,7 @@ async function save({ manual = false, force = false } = {}) {
     S.conflict = false;
     clearBanner('save');
     clearBanner('conflict');
+    if (S.kind === 'geo' && editor.view.state.doc.length > LIVE_GEO_MAX && $('#workspace').dataset.mode !== 'edit') renderPreview();
   } catch (e) {
     S.failed = true;
     reportSaveError(e);
@@ -552,31 +588,98 @@ async function renameFile() {
     S.meta = { ...S.meta, ...result };
     renderFileName();
     editor.setLanguage(S.meta.name);
-    S.isMarkdown = isMarkdownFile(S.meta);
-    setMode(prefs.get('mode', 'edit'));
+    const kind = fileKind(S.meta);
+    if (kind !== S.kind && S.kind !== 'kmz' && kind !== 'kmz') {
+      S.kind = kind;
+      resetPreview();
+      setMode(savedMode());
+    }
   } catch (e) {
     setBanner('rename', { kind: 'error', text: `Not renamed. Google Drive says: ${e.message || e}` });
   }
 }
 
+// View modes. Markdown: Edit / Split / Preview, starting in Edit. GPX and KML: Map / Split /
+// Edit, starting on the map. KMZ: the map only. Each kind remembers its last mode.
+const MODES = {
+  markdown: [['edit', 'Edit'], ['split', 'Split'], ['preview', 'Preview']],
+  geo: [['preview', 'Map'], ['split', 'Split'], ['edit', 'Edit']],
+};
+const DEFAULT_MODE = { markdown: 'edit', geo: 'preview', kmz: 'preview', text: 'edit' };
+
+function savedMode() {
+  if (S.kind === 'markdown') return prefs.get('mode.markdown', prefs.get('mode', 'edit'));
+  if (S.kind === 'geo') return prefs.get('mode.geo', 'preview');
+  return DEFAULT_MODE[S.kind];
+}
+
+function modeButtons() {
+  const modes = (S.kind === 'markdown' && !S.large) || S.kind === 'geo' ? MODES[S.kind] : [];
+  const box = $('#view-mode');
+  if (box.dataset.kind !== S.kind || box.childElementCount !== modes.length) {
+    box.dataset.kind = S.kind;
+    box.replaceChildren(...modes.map(([mode, label]) => el('button', {
+      type: 'button',
+      'data-mode': mode,
+      class: mode === 'split' ? 'wide-only' : null,
+      text: label,
+      onclick: () => {
+        prefs.set(`mode.${S.kind}`, mode);
+        setMode(mode);
+      },
+    })));
+  }
+  box.hidden = modes.length === 0;
+  return modes.map(([mode]) => mode);
+}
+
 function setMode(mode) {
-  // No preview for huge Markdown files: rendering 20+ MB of Markdown on every pause would stall.
-  const previewable = S.isMarkdown && !S.large;
-  const m = previewable && ['edit', 'split', 'preview'].includes(mode) ? mode : 'edit';
+  const allowed = modeButtons();
+  let m = allowed.includes(mode) ? mode : (allowed.length ? DEFAULT_MODE[S.kind] : 'edit');
+  if (S.kind === 'kmz') m = 'preview';
+  // Split doesn't fit on a phone: fall back to the kind's main view.
+  if (m === 'split' && window.matchMedia('(max-width: 760px)').matches) m = DEFAULT_MODE[S.kind] === 'preview' ? 'preview' : 'edit';
   $('#workspace').dataset.mode = m;
-  $('#view-mode').hidden = !previewable;
   for (const b of document.querySelectorAll('#view-mode button')) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
   if (m !== 'edit') renderPreview();
 }
 
+/** Empty the preview pane when a different kind of file (or none) is shown there. */
+function resetPreview() {
+  clearTimeout(previewTimer);
+  S.geoView?.destroy();
+  S.geoView = null;
+  const preview = $('#preview');
+  preview.replaceChildren();
+  preview.classList.toggle('geo', S.kind === 'geo' || S.kind === 'kmz');
+  preview.setAttribute('aria-label', S.kind === 'geo' || S.kind === 'kmz' ? 'Map' : 'Markdown preview');
+}
+
+// Big GPX/KML files: re-reading them on every pause would stall typing; the map catches up
+// after each save instead.
+const LIVE_GEO_MAX = 5 * 1024 * 1024;
+
 let previewTimer = 0;
 function schedulePreview() {
   if ($('#workspace').dataset.mode === 'edit') return;
+  if (S.kind === 'geo' && editor.view.state.doc.length > LIVE_GEO_MAX) return;
   clearTimeout(previewTimer);
-  previewTimer = setTimeout(renderPreview, 250);
+  previewTimer = setTimeout(renderPreview, S.kind === 'geo' ? 600 : 250);
 }
 
 async function renderPreview() {
+  if (S.kind === 'geo' || S.kind === 'kmz') {
+    const { createGeoView, parseGeo } = await import('./geoview.js');
+    if (!S.geoView) S.geoView = createGeoView($('#preview'));
+    const view = S.geoView;
+    try {
+      view.show(parseGeo(S.kind === 'kmz' ? S.bytes : editor.text()));
+    } catch (e) {
+      view.showError(e.message || String(e));
+    }
+    view.resize();
+    return;
+  }
   const { renderInto } = await import('./markdown.js');
   renderInto($('#preview'), editor.text());
 }
@@ -588,6 +691,7 @@ function fillEncodingSelect(select) {
 function syncMenu() {
   if (!S.meta) return;
   $('#reopen-as').value = S.readEncoding;
+  $('#reopen-as').disabled = S.kind === 'kmz';
   $('#save-in').value = S.enc;
   $('#eol').value = S.eol;
   for (const id of ['#save-in', '#eol']) $(id).disabled = S.readOnly;
@@ -610,12 +714,6 @@ function wireHeader() {
   fillEncodingSelect($('#save-in'));
   $('#file-name').addEventListener('click', renameFile);
   $('#save').addEventListener('click', () => save({ manual: true }));
-  for (const b of document.querySelectorAll('#view-mode button')) {
-    b.addEventListener('click', () => {
-      prefs.set('mode', b.dataset.mode);
-      setMode(b.dataset.mode);
-    });
-  }
   $('#menu-btn').addEventListener('click', (e) => {
     e.stopPropagation();
     const open = $('#menu').hidden;

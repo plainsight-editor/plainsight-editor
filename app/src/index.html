@@ -25,11 +25,8 @@
     <span id="format" class="format"></span>
   </div>
   <div class="tools" id="tools" hidden>
-    <div class="seg" id="view-mode" role="group" aria-label="View" hidden>
-      <button type="button" data-mode="edit">Edit</button>
-      <button type="button" data-mode="split" class="wide-only">Split</button>
-      <button type="button" data-mode="preview">Preview</button>
-    </div>
+    <!-- Filled by main.js: Edit/Split/Preview for Markdown, Map/Split/Edit for GPX and KML. -->
+    <div class="seg" id="view-mode" role="group" aria-label="View" hidden></div>
     <button type="button" id="save" class="primary">Save</button>
     <button type="button" id="menu-btn" class="icon" aria-haspopup="true" aria-expanded="false" aria-controls="menu" title="More">⋯</button>
   </div>
@@ -58,7 +55,8 @@
   <section id="landing" class="page landing" data-page hidden>
     <h1><img src="icon.svg" alt="" width="40" height="40"> Plainsight</h1>
     <p class="lead">A plain-text editor for Google Drive. Open <code>.txt</code>, <code>.md</code> and other text
-      files from Drive's <b>Open with</b> menu, edit them, and they are saved back to the same file.</p>
+      files from Drive's <b>Open with</b> menu, edit them, and they are saved back to the same file.
+      GPX, KML and KMZ files open on a map.</p>
     <ol>
       <li>
         <p>Connect Plainsight to your Google account (once per account):</p>
