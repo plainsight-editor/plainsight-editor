@@ -3,7 +3,7 @@
 
 import './style.css';
 import {
-  CLIENT_ID, APP_NAME, AUTOSAVE_DELAY_MS, RETRY_DELAY_MS, LARGE_BYTES, SIMPLE_UPLOAD_MAX, maxBytes,
+  CLIENT_ID, APP_NAME, LARGE_BYTES, SIMPLE_UPLOAD_MAX, maxBytes,
 } from './config.js';
 import * as auth from './auth.js';
 import * as drive from './drive.js';
@@ -63,10 +63,8 @@ const S = {
   conflict: false,
   failed: false,
   needAuth: false,
-  timer: 0,
 };
 const dirty = () => S.gen !== S.savedGen || S.formatDirty;
-const autosaveOn = () => prefs.get('autosave', true) && !S.large;
 const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
 
 const editor = createEditor($('#editor'), {
@@ -75,7 +73,6 @@ const editor = createEditor($('#editor'), {
     S.failed = false;
     refreshStatus();
     schedulePreview();
-    scheduleSave();
   },
   onSave: () => save({ manual: true }),
 });
@@ -120,7 +117,7 @@ function parseRequest() {
 
 /**
  * Wait for the user to sign in: a full page before a file is open, a banner after.
- * Concurrent callers (an autosave and a rename, say) share one prompt and one result.
+ * Concurrent callers (a save and a rename, say) share one prompt and one result.
  */
 let pendingSignIn = null;
 function signInPrompt({ inline, reason }) {
@@ -229,7 +226,6 @@ function openError(e) {
 }
 
 async function openFile() {
-  clearTimeout(S.timer);
   let meta;
   let bytes;
   try {
@@ -342,7 +338,7 @@ function presentKmz() {
 function showLargeBanner() {
   const size = mb(S.bytes.length);
   if (S.largeUnlocked) {
-    setBanner('large', { text: `Large file (${size}): changes are saved only when you press Save, and each save uploads the whole file.` });
+    setBanner('large', { text: `Large file (${size}): each save uploads the whole file.` });
   } else {
     setBanner('large', {
       kind: 'warn',
@@ -400,12 +396,8 @@ async function createFile() {
 }
 
 // ---------------------------------------------------------------- saving
-
-function scheduleSave(delay = AUTOSAVE_DELAY_MS) {
-  clearTimeout(S.timer);
-  if (!autosaveOn() || S.readOnly || S.conflict || !dirty()) return;
-  S.timer = setTimeout(() => save(), delay);
-}
+// Only on request: the Save button or Ctrl+S (Mike, 2026-12-09: no autosave for any file).
+// Closing the tab with unsaved changes asks first.
 
 function changedInDrive(remote) {
   if (remote.md5Checksum && S.known.md5) return remote.md5Checksum !== S.known.md5;
@@ -413,7 +405,6 @@ function changedInDrive(remote) {
 }
 
 async function save({ manual = false, force = false } = {}) {
-  clearTimeout(S.timer);
   if (!S.meta || S.readOnly) return;
   if (manual) S.conflict = false;
   if (S.conflict && !force) return;
@@ -485,8 +476,9 @@ async function save({ manual = false, force = false } = {}) {
     refreshStatus();
     syncMenu();
     if (S.pending) {
+      // Save was pressed again while saving: save what was typed since.
       S.pending = false;
-      if (dirty() && !S.failed) scheduleSave(0);
+      if (dirty() && !S.failed && !S.conflict) save();
     }
   }
 }
@@ -495,13 +487,9 @@ function reportSaveError(e) {
   if (e instanceof drive.DriveError && e.transient) {
     setBanner('save', {
       kind: 'warn',
-      text: `Not saved yet: ${e.message}${autosaveOn() ? ' Trying again shortly.' : ''}`,
-      actions: [{ label: 'Retry now', primary: true, run: () => save({ manual: true }) }],
+      text: `Not saved yet: ${e.message}`,
+      actions: [{ label: 'Retry', primary: true, run: () => save({ manual: true }) }],
     });
-    if (autosaveOn()) {
-      clearTimeout(S.timer);
-      S.timer = setTimeout(() => save({ manual: true }), RETRY_DELAY_MS);
-    }
     return;
   }
   setBanner('save', {
@@ -696,9 +684,6 @@ function syncMenu() {
   $('#eol').value = S.eol;
   for (const id of ['#save-in', '#eol']) $(id).disabled = S.readOnly;
   $('#wrap').checked = prefs.get('wrap', true);
-  $('#autosave').checked = autosaveOn();
-  $('#autosave').disabled = S.large;
-  $('#autosave').parentElement.title = S.large ? 'Off for large files: every save uploads the whole file.' : '';
   const link = driveLink(S.meta);
   $('#drive-link').hidden = !link;
   if (link) $('#drive-link').href = link;
@@ -741,23 +726,16 @@ function wireHeader() {
     S.bom = S.enc.startsWith('utf-16') ? true : (S.enc === 'utf-8' && S.bom);
     S.formatDirty = true;
     refreshStatus();
-    scheduleSave();
   });
   $('#eol').addEventListener('change', (e) => {
     S.eol = e.target.value;
     S.formatDirty = true;
     clearBanner('eol');
     refreshStatus();
-    scheduleSave();
   });
   $('#wrap').addEventListener('change', (e) => {
     prefs.set('wrap', e.target.checked);
     editor.setWrap(e.target.checked);
-  });
-  $('#autosave').addEventListener('change', (e) => {
-    prefs.set('autosave', e.target.checked);
-    refreshStatus();
-    scheduleSave();
   });
   $('#switch-account').addEventListener('click', () => {
     closeMenu();
@@ -796,10 +774,6 @@ window.addEventListener('beforeunload', (e) => {
     e.preventDefault();
     e.returnValue = '';
   }
-});
-// Phones rarely fire beforeunload: save as soon as the tab goes to the background.
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && autosaveOn() && dirty()) save();
 });
 window.addEventListener('keydown', (e) => {
   // The editor handles Ctrl+S itself when it has focus (and marks the event handled).

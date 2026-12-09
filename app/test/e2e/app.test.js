@@ -19,7 +19,7 @@ after(async () => {
 });
 
 const T = { timeout: 60000 };
-const AUTOSAVE_WAIT = 3500; // longer than the 2.5 s autosave delay
+const IDLE = 3500; // long enough that an autosave (there is none) would have happened
 const USER = '104857600000000000001';
 
 function legacy(text, encoding) {
@@ -49,6 +49,9 @@ async function typeAtEnd(page, text) {
   await page.keyboard.type(text);
 }
 
+/** Saving happens only on request: Ctrl+S in the editor. */
+const saveNow = (page) => page.keyboard.press('Control+S');
+
 function clean(page, allowed = []) {
   const unexpected = page.cspViolations.filter((v) => !allowed.some((re) => re.test(v)));
   assert.deepEqual(unexpected, [], 'unexpected CSP violations');
@@ -76,7 +79,7 @@ test('landing page: connect adds the Open with permission', T, async () => {
   await context.close();
 });
 
-test('open a UTF-8 file, edit, autosave in place', T, async () => {
+test('open a UTF-8 file, edit, save in place', T, async () => {
   const id = 'fileUTF8AAAAAAA1';
   const { context, drive } = await fresh([{ id, name: 'notes.txt', bytes: 'Hello\nworld\n' }]);
   const page = await openPage(context, origin, drive, { state: openState(id) });
@@ -86,13 +89,34 @@ test('open a UTF-8 file, edit, autosave in place', T, async () => {
   assert.equal(await page.title(), 'notes.txt – Plainsight');
   await page.locator('#status[data-kind="saved"]').waitFor();
   await typeAtEnd(page, 'Привет');
-  await until(() => drive.files.get(id).bytes.toString() === 'Hello\nworld\nПривет', 'autosave');
+  await saveNow(page);
+  await until(() => drive.files.get(id).bytes.toString() === 'Hello\nworld\nПривет', 'save');
   await page.locator('#status[data-kind="saved"]').waitFor();
   assert.equal(await page.locator('#format').textContent(), '');
   const upload = drive.uploads(id).at(-1);
   assert.match(upload.auth, /^Bearer tok-/);
   assert.equal(upload.query.uploadType, 'media');
   clean(page);
+  await context.close();
+});
+
+test('nothing is saved until Save; closing with unsaved changes asks first', T, async () => {
+  const id = 'fileManualAAAAA1';
+  const { context, drive } = await fresh([{ id, name: 'm.txt', bytes: 'a' }]);
+  const page = await openPage(context, origin, drive, { state: openState(id) });
+  await signIn(page);
+  await typeAtEnd(page, 'b');
+  await page.waitForTimeout(IDLE);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  assert.equal(drive.uploads(id).length, 0, 'no automatic save');
+  assert.equal(await page.locator('#status').textContent(), 'Unsaved changes');
+  assert.equal(await page.locator('#save').isEnabled(), true);
+  assert.equal(await page.locator('#menu #autosave').count(), 0, 'no autosave setting');
+  // Leaving the page now asks first.
+  const dialog = new Promise((resolve) => page.once('dialog', (d) => resolve(d.type())));
+  await page.close({ runBeforeUnload: true });
+  assert.equal(await dialog, 'beforeunload');
+  assert.equal(drive.uploads(id).length, 0);
   await context.close();
 });
 
@@ -104,6 +128,7 @@ test('Windows-1251 with CRLF stays Windows-1251 with CRLF', T, async () => {
   assert.equal(await editorText(page), 'Первая строка\nВторая строка\n');
   assert.equal(await page.locator('#format').textContent(), 'Windows-1251 · CRLF');
   await typeAtEnd(page, 'Третья');
+  await saveNow(page);
   const expected = legacy('Первая строка\r\nВторая строка\r\nТретья', 'windows-1251');
   await until(() => drive.files.get(id).bytes.equals(expected), 'cp1251 save');
   clean(page);
@@ -174,12 +199,14 @@ test('a change made elsewhere is not overwritten without asking', T, async () =>
   await signIn(page);
   drive.touch(id, 'changed on the phone\n');
   await typeAtEnd(page, 'X');
+  await saveNow(page);
   await page.getByText('was changed in Google Drive').waitFor();
   assert.equal(drive.files.get(id).bytes.toString(), 'changed on the phone\n');
   assert.equal(await page.locator('#status').textContent(), 'Changed in Drive');
-  // Further typing doesn't sneak a save past the conflict.
+  // Saving again checks again; still changed, so still nothing is overwritten.
   await page.keyboard.type('Y');
-  await page.waitForTimeout(3500);
+  await saveNow(page);
+  await page.waitForTimeout(500);
   assert.equal(drive.uploads(id).length, 0);
   await page.getByRole('button', { name: 'Overwrite with mine' }).click();
   await until(() => drive.files.get(id).bytes.toString() === 'one\nXY', 'overwrite');
@@ -195,6 +222,7 @@ test('an expired sign-in asks again without losing the text', T, async () => {
   await signIn(page);
   drive.revoked.add(drive.calls.at(-1).auth.slice(7));
   await typeAtEnd(page, ' more');
+  await saveNow(page);
   await page.locator('#banners').getByRole('button', { name: 'Continue with Google' }).click();
   await until(() => drive.files.get(id).bytes.toString() === 'start more', 'save after new sign-in');
   assert.equal(await page.evaluate(() => window.__gisCount), 2);
@@ -223,6 +251,7 @@ test('characters a code page lacks: offer UTF-8 instead of corrupting', T, async
   await signIn(page);
   assert.equal(await page.locator('#format').textContent(), 'KOI8-R');
   await typeAtEnd(page, '€');
+  await saveNow(page);
   await page.getByRole('button', { name: 'Save as UTF-8 instead' }).click();
   await until(() => drive.files.get(id).bytes.toString('utf8') === 'Привет, как дела у нас\n€', 'utf-8 save');
   assert.equal(await page.locator('#format').textContent(), '');
@@ -244,6 +273,7 @@ test("Drive's New menu creates a file in the folder", T, async () => {
   assert.deepEqual(created.parents, [folderId]);
   assert.match(decodeURIComponent(page.url()), /"ids":\["newfile000001"\]/, 'reload reopens instead of creating again');
   await typeAtEnd(page, 'milk');
+  await saveNow(page);
   await until(() => drive.files.get('newfile000001').bytes.toString() === 'milk', 'save new file');
   clean(page);
   await context.close();
@@ -282,8 +312,9 @@ test('a temporary Drive error is retried', T, async () => {
   await signIn(page);
   drive.failNext = { status: 503, message: 'Backend Error' };
   await typeAtEnd(page, 'y');
+  await saveNow(page);
   await page.getByText('Not saved yet').waitFor();
-  await page.getByRole('button', { name: 'Retry now' }).click();
+  await page.getByRole('button', { name: 'Retry' }).click();
   await until(() => drive.files.get(id).bytes.toString() === 'xy', 'retry');
   clean(page, [/status of 503/]);
   await context.close();
@@ -329,7 +360,7 @@ function bigText(bytes) {
   return line.repeat(Math.ceil(bytes / line.length));
 }
 
-test('a 6 MB file autosaves through a resumable upload', T, async () => {
+test('a 6 MB file saves through a resumable upload', T, async () => {
   const id = 'fileSixMBAAAAAA1';
   const text = bigText(6 * 1024 * 1024);
   const { context, drive } = await fresh([{ id, name: 'six.txt', bytes: text }]);
@@ -337,7 +368,8 @@ test('a 6 MB file autosaves through a resumable upload', T, async () => {
   await signIn(page);
   await page.locator('#status[data-kind="saved"]').waitFor();
   await typeAtEnd(page, 'END');
-  await until(() => drive.files.get(id).bytes.length === Buffer.byteLength(text) + 3, 'resumable autosave', 20000);
+  await saveNow(page);
+  await until(() => drive.files.get(id).bytes.length === Buffer.byteLength(text) + 3, 'resumable save', 20000);
   assert.equal(drive.files.get(id).bytes.subarray(-4).toString(), '\nEND');
   const kinds = drive.calls.filter((c) => c.path === `/upload/drive/v3/files/${id}`).map((c) => `${c.method} ${c.query.uploadType}`);
   assert.deepEqual(kinds, ['PATCH resumable', 'PUT resumable']);
@@ -346,7 +378,7 @@ test('a 6 MB file autosaves through a resumable upload', T, async () => {
   await context.close();
 });
 
-test('a large file opens view-only and is saved only by hand', T, async () => {
+test('a large file opens view-only; Edit anyway unlocks it', T, async () => {
   const id = 'fileLargeAAAAAA1';
   const text = bigText(21 * 1024 * 1024);
   const { context, drive } = await fresh([{ id, name: 'Timeline.json', mimeType: 'application/json', bytes: text }]);
@@ -357,15 +389,8 @@ test('a large file opens view-only and is saved only by hand', T, async () => {
   assert.equal(await page.locator('.cm-content').getAttribute('contenteditable'), 'false');
 
   await page.getByRole('button', { name: 'Edit anyway' }).click();
-  await page.getByText('saved only when you press Save').waitFor();
-  await page.locator('#menu-btn').click();
-  assert.equal(await page.locator('#autosave').isChecked(), false);
-  assert.equal(await page.locator('#autosave').isDisabled(), true);
-  await page.locator('#menu-btn').click();
-
+  await page.getByText('each save uploads the whole file').waitFor();
   await typeAtEnd(page, 'X');
-  await page.waitForTimeout(AUTOSAVE_WAIT);
-  assert.equal(drive.uploads(id).length, 0, 'no autosave for large files');
   assert.equal(await page.locator('#status').textContent(), 'Unsaved changes');
   await page.locator('#save').click();
   await until(() => drive.files.get(id).bytes.length === Buffer.byteLength(text) + 1, 'manual save', 30000);

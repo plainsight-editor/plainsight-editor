@@ -175,8 +175,9 @@ test('Split view: the map follows the text, and broken XML is reported', T, asyn
   await page.keyboard.insertText('<oops');
   await page.locator('.geo-error', { hasText: 'Not valid XML' }).waitFor();
   assert.match(await statsText(page), /Distance\s+11\.1 km/, 'last good drawing kept');
-  // The edits were saved as usual.
-  await until(() => drive.files.get(id).bytes.toString().endsWith('<oops'), 'autosave');
+  // The edits save as usual (on request).
+  await page.keyboard.press('Control+S');
+  await until(() => drive.files.get(id).bytes.toString().endsWith('<oops'), 'save');
   // Replacing a multi-line selection in a syntax-highlighted document makes Chrome's own
   // editing code try an inline style (seen with any .xml file, map or not); the CSP blocks
   // it and CodeMirror redraws from its own state.
