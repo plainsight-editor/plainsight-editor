@@ -2,8 +2,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  haversine, extractLines, countPoints, trackStats, elevationProfile,
-  formatDistance, formatDuration, formatMeters, formatSpeed,
+  haversine, extractLines, countPoints, trackStats, trackSeries, smoothSpeeds, autoRange, binOf,
+  colourRuns, chartPoints, nearestIndex, quantile, RAMPS,
+  formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
 } from '../../src/geo.js';
 
 const near = (actual, expected, tolerance, what) => assert.ok(Math.abs(actual - expected) <= tolerance, `${what}: ${actual} vs ${expected}`);
@@ -64,14 +65,66 @@ test('trackStats without elevation or time', () => {
   near(s.distance, 111195, 5, 'distance');
 });
 
-test('elevationProfile: cumulative distance, thinned to the limit', () => {
-  const coords = Array.from({ length: 5000 }, (_, i) => [8, 47 + i * 0.0001, 400 + (i % 50)]);
-  const profile = elevationProfile([{ coords, times: null }], 500);
-  assert.ok(profile.length <= 501);
-  assert.equal(profile[0].d, 0);
-  near(profile[profile.length - 1].d, 4999 * 11.1195, 5, 'total');
-  assert.ok(profile.every((p, i) => i === 0 || p.d >= profile[i - 1].d));
-  assert.deepEqual(elevationProfile([{ coords: [[0, 0], [0, 1]], times: null }]), []);
+test('trackSeries: cumulative distance across lines, elevation and time per point', () => {
+  const series = trackSeries([
+    { coords: [[8, 47, 400], [8, 47.001, 410]], times: ['2026-06-01T08:00:00Z', '2026-06-01T08:01:00Z'] },
+    { coords: [[8, 47.01], [8, 47.011]], times: null },
+  ]);
+  assert.equal(series.length, 2);
+  near(series[0][1].d, 111.195, 0.01, 'first line');
+  near(series[1][1].d, 222.39, 0.02, 'distance continues into the second line');
+  assert.equal(series[1][0].ele, null);
+  assert.ok(Number.isNaN(series[1][0].t));
+  assert.equal(series[1][0].speed, null);
+  near(series[0][0].speed, 6.67, 0.01, 'speed of a sparse track from its neighbours');
+});
+
+test('smoothSpeeds: a 30 s window flattens GPS jitter', () => {
+  // 1 fix per second, 10 km/h (2.78 m/s), but every other fix jumps 5 m ahead and back.
+  const pts = [];
+  for (let i = 0; i < 120; i++) pts.push({ t: i * 1000, d: i * (10 / 3.6) + (i % 2 ? 5 : 0) });
+  smoothSpeeds(pts, 30);
+  for (const p of pts.slice(20, 100)) near(p.speed, 10, 0.8, 'smoothed speed');
+  // Fix-to-fix speeds of the same track swing between about 28 and -8 km/h.
+  const naive = pts.slice(1).map((p, i) => ((p.d - pts[i].d) / ((p.t - pts[i].t) / 1000)) * 3.6);
+  assert.ok(Math.max(...naive) > 20 && Math.min(...naive) < 0);
+});
+
+test('autoRange: elevation min-max to 10 m, speed 5th-95th percentile', () => {
+  const series = [[...Array.from({ length: 100 }, (_, i) => ({ ele: 503 + i, speed: 4 + (i % 10) / 2 })), { ele: 650, speed: 90 }]];
+  assert.deepEqual(autoRange(series, 'ele'), [500, 650]);
+  const [lo, hi] = autoRange(series, 'speed');
+  assert.ok(lo >= 4 && hi <= 9, `a 90 km/h spike doesn't stretch the range: ${lo}-${hi}`);
+  assert.equal(autoRange([[{ ele: null, speed: null }]], 'ele'), null);
+  assert.deepEqual(autoRange([[{ ele: 500 }, { ele: 501 }]], 'ele'), [500, 510]);
+});
+
+test('binOf and colourRuns', () => {
+  assert.equal(binOf(500, [500, 600], 5), 0);
+  assert.equal(binOf(599.9, [500, 600], 5), 4);
+  assert.equal(binOf(600, [500, 600], 5), 4);
+  assert.equal(binOf(-20, [500, 600], 5), 0, 'below the range clamps');
+  assert.equal(binOf(9000, [500, 600], 5), 4, 'above the range clamps');
+  assert.equal(binOf(null, [500, 600], 5), -1);
+  const pts = [500, 505, 510, 550, 555, 590].map((ele, i) => ({ lat: 47 + i / 1000, lon: 8, ele }));
+  const runs = colourRuns(pts, 'ele', [500, 600], 5);
+  assert.deepEqual(runs.map((r) => r.bin), [0, 1, 2, 3]);
+  assert.equal(runs[0].coords.length, 3, 'consecutive segments in one bin share a run');
+  assert.deepEqual(runs[1].coords[0], runs[0].coords.at(-1), 'runs join up');
+  assert.equal(RAMPS.ele.length, 5);
+  assert.equal(RAMPS.speed.length, 5);
+});
+
+test('chartPoints thins but keeps peaks; nearestIndex finds the closest x', () => {
+  const series = [Array.from({ length: 10000 }, (_, i) => ({ d: i, t: 1000 * i, ele: i === 5000 ? 999 : 100 }))];
+  const pts = chartPoints(series, 'd', 'ele', 1000);
+  assert.ok(pts.length <= 1100, `thinned to ${pts.length}`);
+  assert.ok(pts.some((p) => p.ele === 999), 'the peak survives thinning');
+  assert.ok(pts.every((p, i) => i === 0 || p.d >= pts[i - 1].d), 'sorted');
+  assert.equal(pts[nearestIndex(pts, 'd', 5000)].d, 5000);
+  assert.equal(nearestIndex([{ d: 0 }, { d: 10 }], 'd', 6), 1);
+  assert.equal(nearestIndex([{ d: 0 }], 'd', 6), 0);
+  assert.equal(quantile([1, 2, 3, 4], 0.5), 2.5);
 });
 
 test('formatting', () => {
@@ -84,4 +137,7 @@ test('formatting', () => {
   assert.equal(formatDuration(50 * 3600), '2 d 2 h');
   assert.equal(formatMeters(2310), '2 310 m');
   assert.equal(formatSpeed(10000, 3600), '10.0 km/h');
+  assert.equal(formatKmh(4.84), '4.8 km/h');
+  assert.equal(formatClock(Date.parse('2026-06-01T08:05:00Z'), { timeZone: 'Europe/Zurich' }), '10:05');
+  assert.equal(formatClock(Date.parse('2026-06-01T08:05:00Z'), { timeZone: 'Europe/Zurich', withDate: true }), '1 Jun, 10:05');
 });

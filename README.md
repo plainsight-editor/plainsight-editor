@@ -17,9 +17,15 @@ Live at <https://plainsight-editor.github.io/plainsight-editor/>, served by GitH
   in Drive since it was opened (another device, another person), and if so asks instead of
   overwriting.
 - Maps: GPX, KML and KMZ files open in a **Map** view (Map / Split / Edit). It shows the
-  tracks, routes and places on OpenStreetMap, start and end markers, stats (distance, time, moving time,
-  speed, climb, elevation range) and an elevation profile linked to the map. In Split view the
-  map follows the text as you edit. KMZ (zipped KML, e.g. from Google My Maps) is view-only.
+  tracks, routes and places on OpenStreetMap, start and end markers, and stats: distance, time,
+  moving time, speed, climb and elevation range. Below the map are **elevation and speed charts**,
+  stacked and sharing one axis that switches between **distance and time**. Hovering a chart
+  marks the spot on the map and reads out every value there. **Colour** (top right of the
+  map) colours the track by elevation (blue) or speed (orange) in five bins. The lowest and
+  highest values can be edited, and **Auto** resets them. Speed is averaged over 30 s
+  windows, so GPS jitter doesn't show as spikes, and its automatic colour range spans the
+  5th to 95th percentile. In Split view the map follows the text as you edit. KMZ (zipped KML,
+  e.g. from Google My Maps) is view-only.
 - Large files: up to 250 MB on a computer and 50 MB on a phone. The browser holds a file
   several times over (bytes, decoded text, the editor's copy), roughly 5-7x its size. Above
   20 MB a file opens view-only, and **Edit anyway** unlocks it (every save of it uploads the

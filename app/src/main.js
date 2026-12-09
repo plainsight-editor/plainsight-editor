@@ -658,7 +658,7 @@ function schedulePreview() {
 async function renderPreview() {
   if (S.kind === 'geo' || S.kind === 'kmz') {
     const { createGeoView, parseGeo } = await import('./geoview.js');
-    if (!S.geoView) S.geoView = createGeoView($('#preview'));
+    if (!S.geoView) S.geoView = createGeoView($('#preview'), { prefs });
     const view = S.geoView;
     try {
       view.show(parseGeo(S.kind === 'kmz' ? S.bytes : editor.text()));

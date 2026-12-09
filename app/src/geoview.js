@@ -1,5 +1,6 @@
-// Map view for GPX, KML and KMZ files: the track on OpenStreetMap, stats, and an elevation
-// profile. Loaded on demand (Leaflet and friends are only fetched for these files).
+// Map view for GPX, KML and KMZ files: the track on OpenStreetMap, stats, elevation and speed
+// charts, and colouring the track by elevation or speed. Loaded on demand (Leaflet and
+// friends are only fetched for these files).
 //
 // What leaves the browser: map tiles for the area on screen are fetched from
 // tile.openstreetmap.org (OpenStreetMap Foundation), so it learns roughly where you look and
@@ -11,8 +12,8 @@ import L from 'leaflet';
 import { gpx, kml } from '@tmcw/togeojson';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
-  extractLines, countPoints, trackStats, elevationProfile,
-  formatDistance, formatDuration, formatMeters, formatSpeed,
+  extractLines, countPoints, trackStats, trackSeries, autoRange, binOf, colourRuns, chartPoints,
+  nearestIndex, RAMPS, formatDistance, formatDuration, formatMeters, formatSpeed, formatKmh, formatClock,
 } from './geo.js';
 import { sanitizeRich } from './safehtml.js';
 import { el } from './ui.js';
@@ -22,6 +23,7 @@ const ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright">OpenSt
 const TILE_TIMEOUT_MS = 10000;
 const MAX_KML_BYTES = 200 * 1024 * 1024;
 const CANVAS_ABOVE_POINTS = 20000;
+const BINS = 5;
 
 // DOMParser is a Trusted Types sink. This policy passes text through unchanged, and is used
 // only to parse GPX/KML as XML: an XML document from DOMParser is inert (not part of the
@@ -62,6 +64,7 @@ export function parseGeo(input) {
 
 const COLOR = /^#[0-9a-f]{6}$/i;
 const ACCENT = '#2563eb';
+const isLine = (f) => f.geometry?.type === 'LineString' || f.geometry?.type === 'MultiLineString';
 
 function lineStyle(feature) {
   const p = feature.properties || {};
@@ -103,62 +106,12 @@ const svg = (tag, attrs = {}) => {
   return node;
 };
 
-/** Elevation profile as SVG; calls onHover(point | null) as the pointer moves along it. */
-function drawProfile(box, profile, onHover) {
-  box.replaceChildren();
-  if (profile.length < 2) {
-    box.hidden = true;
-    return;
-  }
-  box.hidden = false;
-  const W = 1000;
-  const H = 100;
-  const total = profile[profile.length - 1].d || 1;
-  let lo = Infinity;
-  let hi = -Infinity;
-  for (const p of profile) {
-    lo = Math.min(lo, p.ele);
-    hi = Math.max(hi, p.ele);
-  }
-  const span = Math.max(hi - lo, 10);
-  const x = (d) => (d / total) * W;
-  const y = (e) => H - 4 - ((e - lo) / span) * (H - 12);
-  const line = profile.map((p, i) => `${i ? 'L' : 'M'}${x(p.d).toFixed(1)},${y(p.ele).toFixed(1)}`).join('');
-  const chart = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Elevation profile' });
-  chart.append(
-    svg('path', { d: `${line}L${W},${H}L0,${H}Z`, class: 'area' }),
-    svg('path', { d: line, class: 'line', 'vector-effect': 'non-scaling-stroke' }),
-  );
-  const cursor = svg('line', { y1: 0, y2: H, class: 'cursor', 'vector-effect': 'non-scaling-stroke', visibility: 'hidden' });
-  chart.append(cursor);
-  const readout = el('div', { class: 'readout', hidden: true });
-  box.append(
-    chart,
-    el('div', { class: 'lbl top', text: formatMeters(hi) }),
-    el('div', { class: 'lbl bottom', text: formatMeters(lo) }),
-    el('div', { class: 'lbl right', text: formatDistance(total) }),
-    readout,
-  );
-  const pick = (event) => {
-    const rect = chart.getBoundingClientRect();
-    const d = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1) * total;
-    let best = profile[0];
-    for (const p of profile) if (Math.abs(p.d - d) < Math.abs(best.d - d)) best = p;
-    cursor.setAttribute('x1', x(best.d));
-    cursor.setAttribute('x2', x(best.d));
-    cursor.setAttribute('visibility', 'visible');
-    readout.hidden = false;
-    readout.textContent = `${formatDistance(best.d)} · ${formatMeters(best.ele)}`;
-    onHover(best);
-  };
-  chart.addEventListener('pointermove', pick);
-  chart.addEventListener('pointerdown', pick);
-  chart.addEventListener('pointerleave', () => {
-    cursor.setAttribute('visibility', 'hidden');
-    readout.hidden = true;
-    onHover(null);
-  });
-}
+// The two measures, each with its own colour: blue for elevation, orange for speed, in the
+// charts and on the map alike.
+const METRICS = {
+  ele: { label: 'Elevation', unit: 'm', step: 10, format: formatMeters, digits: 0 },
+  speed: { label: 'Speed', unit: 'km/h', step: 0.5, format: formatKmh, digits: 1 },
+};
 
 function statsChips(geojson, lines) {
   const s = trackStats(lines);
@@ -178,19 +131,84 @@ function statsChips(geojson, lines) {
 }
 
 /**
+ * The "Colour" control on the map: Plain / Elevation / Speed, and for the last two a legend
+ * of five bins with editable lowest and highest values and an Auto (reset) button.
+ */
+function colourControl({ onMode, onRange, onAuto }) {
+  const select = el('select', { 'aria-label': 'Colour the track by' },
+    el('option', { value: 'plain', text: 'Plain' }),
+    el('option', { value: 'ele', text: 'Elevation' }),
+    el('option', { value: 'speed', text: 'Speed' }));
+  const min = el('input', { type: 'number', inputmode: 'decimal', class: 'range-min', 'aria-label': 'Lowest value' });
+  const max = el('input', { type: 'number', inputmode: 'decimal', class: 'range-max', 'aria-label': 'Highest value' });
+  const swatches = Array.from({ length: BINS }, () => el('span', { class: 'swatch' }));
+  const unit = el('span', { class: 'unit' });
+  const auto = el('button', { type: 'button', class: 'auto', text: 'Auto', title: "Reset to this track's range" });
+  const legend = el('div', { class: 'legend', hidden: true }, min, el('span', { class: 'swatches' }, swatches), max, unit, auto);
+  const box = el('div', { class: 'geo-colour' }, el('label', {}, el('span', { text: 'Colour' }), select), legend);
+  L.DomEvent.disableClickPropagation(box);
+  L.DomEvent.disableScrollPropagation(box);
+
+  select.addEventListener('change', () => onMode(select.value));
+  const changed = () => {
+    const lo = Number(min.value);
+    const hi = Number(max.value);
+    const ok = min.value !== '' && max.value !== '' && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo;
+    min.setAttribute('aria-invalid', String(!ok));
+    max.setAttribute('aria-invalid', String(!ok));
+    if (ok) onRange([lo, hi]);
+  };
+  min.addEventListener('change', changed);
+  max.addEventListener('change', changed);
+  auto.addEventListener('click', onAuto);
+
+  const Control = L.Control.extend({ onAdd: () => box });
+  return {
+    control: new Control({ position: 'topright' }),
+    update({ mode, available, range }) {
+      for (const option of select.options) option.disabled = option.value !== 'plain' && !available[option.value];
+      select.value = mode;
+      legend.hidden = mode === 'plain' || !range;
+      if (legend.hidden) return;
+      const metric = METRICS[mode];
+      const [lo, hi] = range;
+      min.value = String(+lo.toFixed(metric.digits));
+      max.value = String(+hi.toFixed(metric.digits));
+      min.step = String(metric.step);
+      max.step = String(metric.step);
+      min.removeAttribute('aria-invalid');
+      max.removeAttribute('aria-invalid');
+      unit.textContent = metric.unit;
+      const width = (hi - lo) / BINS;
+      swatches.forEach((s, i) => {
+        s.style.backgroundColor = RAMPS[mode][i];
+        const from = i === 0 ? `below ${(lo + width).toFixed(metric.digits)}` : null;
+        const to = i === BINS - 1 ? `${(lo + width * i).toFixed(metric.digits)} and above` : null;
+        s.title = `${from || to || `${(lo + width * i).toFixed(metric.digits)}–${(lo + width * (i + 1)).toFixed(metric.digits)}`} ${metric.unit}`;
+      });
+    },
+  };
+}
+
+/**
  * The view inside `container`. show(geojson) draws (and fits the map the first time);
  * showError(message) reports a parse error and keeps the last good drawing.
+ * `prefs` ({get, set}) remembers the colour mode and the charts' x axis.
  */
-export function createGeoView(container) {
+export function createGeoView(container, { prefs } = {}) {
+  const pref = prefs || { get: (k, d) => d, set: () => {} };
   const stats = el('div', { class: 'geo-stats' });
   const error = el('div', { class: 'geo-error', role: 'alert', hidden: true });
   const mapBox = el('div', { class: 'geo-map' });
   const note = el('div', { class: 'geo-note', role: 'status', hidden: true });
-  const profileBox = el('div', { class: 'geo-profile', hidden: true });
-  container.replaceChildren(stats, error, mapBox, profileBox);
+  const charts = el('div', { class: 'geo-charts', hidden: true });
+  container.replaceChildren(stats, error, mapBox, charts);
 
   const map = L.map(mapBox, { zoomControl: true, worldCopyJump: true });
   map.attributionControl.setPrefix(false);
+  // Places, start/end and the hover marker live in their own pane above the tracks, so they
+  // stay on top whatever order Leaflet draws in.
+  map.createPane('geo-top').style.zIndex = 450;
   L.control.scale({ imperial: false }).addTo(map);
   mapBox.append(note);
 
@@ -229,11 +247,37 @@ export function createGeoView(container) {
   });
   tiles.addTo(map);
 
-  let data = null;
+  // State of the current drawing.
+  let geojson = null;
+  let series = [];
+  let renderer;
+  let others = null; // points, polygons and anything that isn't a plain line
+  let lines = null; // the tracks: plain, or coloured runs over a dark casing
   let ends = null;
   let hover = null;
   let fitted = false;
   let bounds = null;
+  let mode = pref.get('geo.colour', 'plain');
+  const userRange = { ele: null, speed: null }; // null: automatic
+  const available = { ele: false, speed: false };
+  const rangeFor = (metric) => userRange[metric] || autoRange(series, metric);
+
+  const colours = colourControl({
+    onMode(value) {
+      mode = value;
+      pref.set('geo.colour', value);
+      drawLines();
+    },
+    onRange(range) {
+      userRange[mode] = range;
+      drawLines();
+    },
+    onAuto() {
+      userRange[mode] = null;
+      drawLines();
+    },
+  });
+  colours.control.addTo(map);
 
   const onHover = (p) => {
     if (!p) {
@@ -243,8 +287,149 @@ export function createGeoView(container) {
     }
     const at = [p.lat, p.lon];
     if (hover) hover.setLatLng(at);
-    else hover = L.circleMarker(at, { radius: 7, color: '#111827', weight: 3, fillColor: '#fff', fillOpacity: 1, interactive: false, className: 'geo-hover' }).addTo(map);
+    else hover = L.circleMarker(at, { pane: 'geo-top', radius: 7, color: '#111827', weight: 3, fillColor: '#fff', fillOpacity: 1, interactive: false, className: 'geo-hover' }).addTo(map);
   };
+
+  function bindPopups(feature, layer) {
+    const content = popupFor(feature);
+    if (content) layer.bindPopup(content, { maxWidth: 320 });
+  }
+
+  function drawLines() {
+    lines?.remove();
+    const active = mode !== 'plain' && available[mode] ? mode : 'plain';
+    const range = active === 'plain' ? null : rangeFor(active);
+    if (!range) {
+      lines = L.geoJSON({ type: 'FeatureCollection', features: geojson.features.filter(isLine) }, {
+        renderer,
+        style: lineStyle,
+        onEachFeature: bindPopups,
+      });
+    } else {
+      lines = L.layerGroup();
+      // A dark casing keeps the light end of the ramp visible on the light map.
+      for (const pts of series) {
+        L.polyline(pts.map((p) => [p.lat, p.lon]), { renderer, color: '#1f2937', weight: 8, opacity: 0.4, interactive: false, className: 'geo-casing' }).addTo(lines);
+      }
+      for (const pts of series) {
+        for (const run of colourRuns(pts, active, range, BINS)) {
+          L.polyline(run.coords, {
+            renderer,
+            color: run.bin < 0 ? '#9ca3af' : RAMPS[active][run.bin],
+            weight: 5,
+            opacity: 1,
+            interactive: false,
+            className: `geo-run geo-bin-${run.bin}`,
+          }).addTo(lines);
+        }
+      }
+    }
+    lines.addTo(map);
+    colours.update({ mode: active, available, range });
+  }
+
+  /** Elevation and speed charts, stacked, sharing one x axis (distance or time). */
+  function drawCharts() {
+    charts.replaceChildren();
+    const hasTime = available.speed;
+    const xKey = hasTime && pref.get('geo.x', 'd') === 't' ? 't' : 'd';
+    const metrics = ['ele', 'speed'].filter((m) => available[m]);
+    if (!metrics.length) {
+      charts.hidden = true;
+      return;
+    }
+    charts.hidden = false;
+    // Every point with an x, for the shared readout and the marker on the map.
+    const base = chartPoints(series, xKey, 'lat', 5000);
+    const x0 = base[0][xKey];
+    const x1 = base[base.length - 1][xKey];
+    const spanX = x1 - x0 || 1;
+    const W = 1000;
+    const H = 60;
+    const xs = (x) => ((x - x0) / spanX) * W;
+
+    const rows = metrics.map((m) => {
+      const pts = chartPoints(series, xKey, m);
+      const values = pts.map((p) => p[m]);
+      let lo = Math.min(...values);
+      let hi = Math.max(...values);
+      if (m === 'speed') {
+        // Speed starts at 0; the top is the 99th percentile so a GPS spike doesn't squash the rest.
+        const sorted = [...values].sort((a, b) => a - b);
+        lo = 0;
+        hi = Math.max(sorted[Math.floor((sorted.length - 1) * 0.99)] * 1.05, 1);
+      }
+      const span = Math.max(hi - lo, m === 'ele' ? 10 : 1);
+      const ys = (v) => H - 3 - ((Math.min(Math.max(v, lo), lo + span) - lo) / span) * (H - 6);
+      const path = pts.map((p, i) => `${i ? 'L' : 'M'}${xs(p[xKey]).toFixed(1)},${ys(p[m]).toFixed(1)}`).join('');
+      const plot = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${METRICS[m].label} by ${xKey === 't' ? 'time' : 'distance'}` });
+      if (m === 'ele') plot.append(svg('path', { d: `${path}L${xs(pts[pts.length - 1][xKey])},${H}L${xs(pts[0][xKey])},${H}Z`, class: 'area' }));
+      plot.append(svg('path', { d: path, class: 'line', 'vector-effect': 'non-scaling-stroke' }));
+      const cursor = svg('line', { y1: 0, y2: H, class: 'cursor', 'vector-effect': 'non-scaling-stroke', visibility: 'hidden' });
+      plot.append(cursor);
+      const value = el('b', { class: 'value' });
+      const head = el('div', { class: 'head' },
+        el('span', { class: 'title', text: METRICS[m].label }),
+        el('span', { class: 'range', text: `${METRICS[m].format(lo)} – ${METRICS[m].format(lo + span)}` }),
+        value);
+      charts.append(el('div', { class: `geo-chart ${m}` }, head, plot));
+      return { m, pts, cursor, value, plot };
+    });
+
+    // The x axis: ends, the shared readout, and the Distance / Time switch.
+    const withDate = xKey === 't' && spanX > 20 * 3600 * 1000;
+    const xLabel = (x) => (xKey === 't' ? formatClock(x, { withDate }) : formatDistance(x));
+    const readout = el('span', { class: 'readout' });
+    const axis = el('div', { class: 'geo-xaxis' }, el('span', { text: xLabel(x0) }), readout, el('span', { text: xLabel(x1) }));
+    if (hasTime) {
+      const seg = el('span', { class: 'seg small', role: 'group', 'aria-label': 'Charts by' });
+      for (const [key, label] of [['d', 'Distance'], ['t', 'Time']]) {
+        seg.append(el('button', {
+          type: 'button',
+          text: label,
+          'aria-pressed': String(key === xKey),
+          onclick: () => {
+            pref.set('geo.x', key);
+            drawCharts();
+          },
+        }));
+      }
+      axis.append(seg);
+    }
+    charts.append(axis);
+
+    const show = (x) => {
+      const p = base[nearestIndex(base, xKey, x)];
+      for (const row of rows) {
+        const q = row.pts[nearestIndex(row.pts, xKey, p[xKey])];
+        row.cursor.setAttribute('x1', xs(p[xKey]));
+        row.cursor.setAttribute('x2', xs(p[xKey]));
+        row.cursor.setAttribute('visibility', 'visible');
+        row.value.textContent = METRICS[row.m].format(q[row.m]);
+      }
+      const parts = [formatDistance(p.d)];
+      if (Number.isFinite(p.t)) parts.push(formatClock(p.t, { withDate }));
+      readout.textContent = parts.join(' · ');
+      onHover(p);
+    };
+    const clear = () => {
+      for (const row of rows) {
+        row.cursor.setAttribute('visibility', 'hidden');
+        row.value.textContent = '';
+      }
+      readout.textContent = '';
+      onHover(null);
+    };
+    for (const row of rows) {
+      const pick = (event) => {
+        const rect = row.plot.getBoundingClientRect();
+        show(x0 + Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1) * spanX);
+      };
+      row.plot.addEventListener('pointermove', pick);
+      row.plot.addEventListener('pointerdown', pick);
+      row.plot.addEventListener('pointerleave', clear);
+    }
+  }
 
   function fit() {
     if (!bounds?.isValid() || !mapBox.offsetWidth) return;
@@ -253,37 +438,41 @@ export function createGeoView(container) {
   }
 
   return {
-    show(geojson) {
+    show(data) {
       error.hidden = true;
-      const lines = extractLines(geojson);
-      const points = lines.reduce((n, l) => n + l.coords.length, 0);
-      data?.remove();
+      geojson = data;
+      const extracted = extractLines(geojson);
+      series = trackSeries(extracted);
+      const points = extracted.reduce((n, l) => n + l.coords.length, 0);
+      renderer = points > CANVAS_ABOVE_POINTS ? L.canvas() : undefined;
+      available.ele = series.some((pts) => pts.some((p) => p.ele !== null));
+      available.speed = series.some((pts) => pts.some((p) => p.speed !== null));
+
+      others?.remove();
       ends?.remove();
-      data = L.geoJSON(geojson, {
-        renderer: points > CANVAS_ABOVE_POINTS ? L.canvas() : undefined,
+      others = L.geoJSON({ type: 'FeatureCollection', features: geojson.features.filter((f) => !isLine(f)) }, {
         // Leaflet applies `style` to point markers too; they keep their own look.
         style: (f) => (f.geometry?.type === 'Point' ? {} : lineStyle(f)),
-        pointToLayer: (f, latlng) => L.circleMarker(latlng, { radius: 7, color: '#fff', weight: 2, fillColor: '#f59e0b', fillOpacity: 1, className: 'geo-place' }),
-        onEachFeature: (f, layer) => {
-          const content = popupFor(f);
-          if (content) layer.bindPopup(content, { maxWidth: 320 });
-        },
+        pointToLayer: (f, latlng) => L.circleMarker(latlng, { pane: 'geo-top', radius: 7, color: '#fff', weight: 2, fillColor: '#f59e0b', fillOpacity: 1, className: 'geo-place' }),
+        onEachFeature: bindPopups,
       }).addTo(map);
-      // Places above the lines they sit on.
-      data.eachLayer((layer) => { if (layer instanceof L.CircleMarker) layer.bringToFront(); });
       ends = L.layerGroup();
-      if (lines.length) {
-        const first = lines[0].coords[0];
-        const lastLine = lines[lines.length - 1].coords;
+      if (extracted.length) {
+        const first = extracted[0].coords[0];
+        const lastLine = extracted[extracted.length - 1].coords;
         const last = lastLine[lastLine.length - 1];
-        L.circleMarker([first[1], first[0]], { radius: 6, color: '#fff', weight: 2, fillColor: '#16a34a', fillOpacity: 1, interactive: false, className: 'geo-start' }).addTo(ends);
-        L.circleMarker([last[1], last[0]], { radius: 6, color: '#fff', weight: 2, fillColor: '#dc2626', fillOpacity: 1, interactive: false, className: 'geo-end' }).addTo(ends);
+        L.circleMarker([first[1], first[0]], { pane: 'geo-top', radius: 6, color: '#fff', weight: 2, fillColor: '#16a34a', fillOpacity: 1, interactive: false, className: 'geo-start' }).addTo(ends);
+        L.circleMarker([last[1], last[0]], { pane: 'geo-top', radius: 6, color: '#fff', weight: 2, fillColor: '#dc2626', fillOpacity: 1, interactive: false, className: 'geo-end' }).addTo(ends);
       }
       ends.addTo(map);
-      bounds = data.getBounds();
-      const chips = statsChips(geojson, lines);
+      drawLines();
+
+      bounds = L.latLngBounds([]);
+      if (others.getLayers().length) bounds.extend(others.getBounds());
+      for (const pts of series) for (const p of pts) bounds.extend([p.lat, p.lon]);
+      const chips = statsChips(geojson, extracted);
       stats.replaceChildren(...(chips.length ? chips : [el('span', { class: 'chip', text: 'No tracks or places in this file.' })]));
-      drawProfile(profileBox, elevationProfile(lines), onHover);
+      drawCharts();
       map.invalidateSize();
       if (!fitted) fit();
       if (!bounds.isValid() && !fitted) map.setView([20, 0], 2);
@@ -291,7 +480,7 @@ export function createGeoView(container) {
     showError(text) {
       error.textContent = text;
       error.hidden = false;
-      if (!data) map.setView([20, 0], 2);
+      if (!geojson) map.setView([20, 0], 2);
     },
     /** After the view becomes visible or changes size. */
     resize() {
