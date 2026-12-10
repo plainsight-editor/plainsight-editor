@@ -1,0 +1,33 @@
+/* Stylesheet for the static privacy page (the app's own stylesheet hides the page until its
+   script runs, which this page doesn't have). */
+:root {
+  --bg: #ffffff;
+  --fg: #1d2127;
+  --muted: #6b7280;
+  --accent: #2563eb;
+  --code-bg: #f5f6f8;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17191d;
+    --fg: #e4e6ea;
+    --muted: #8b929c;
+    --accent: #5b8def;
+    --code-bg: #1f2227;
+    color-scheme: dark;
+  }
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+main { max-width: 44rem; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 28px; margin: 8px 0 4px; }
+h2 { font-size: 19px; margin: 28px 0 8px; }
+a { color: var(--accent); }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9em; background: var(--code-bg); padding: 0.1em 0.3em; border-radius: 4px; }
+li { margin: 6px 0; }
+.updated, .back { color: var(--muted); font-size: 14px; }

@@ -8,6 +8,13 @@ export const CLIENT_ID = __PLAINSIGHT_CLIENT_ID__;
 // Nonce for CodeMirror's <style> elements, matching the page's CSP (see build.mjs).
 export const STYLE_NONCE = __PLAINSIGHT_STYLE_NONCE__;
 
+// Sharing. API_KEY (public by design, restricted in the Cloud console to this site and to the
+// Drive and Picker APIs) reads files shared as "Anyone with the link" without signing in, and
+// opens Google's file picker. PROJECT_NUMBER is the picker's app ID: picking a file grants
+// Plainsight drive.file access to it. Empty API_KEY: both features are off.
+export const API_KEY = __PLAINSIGHT_API_KEY__;
+export const PROJECT_NUMBER = __PLAINSIGHT_PROJECT_NUMBER__;
+
 // drive.file: only files the user opens with Plainsight (or creates with it), never the whole
 // Drive. drive.install: adds Plainsight to Drive's "Open with" and "New" menus.
 export const SCOPE_FILE = 'https://www.googleapis.com/auth/drive.file';

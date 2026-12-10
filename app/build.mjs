@@ -18,6 +18,11 @@ if (clientId && !/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientI
   throw new Error(`Not a Google OAuth client ID: ${clientId}`);
 }
 if (!clientId) console.warn('warning: no Google client ID; the page will say it is not configured');
+const apiKey = process.env.PLAINSIGHT_API_KEY ?? config.apiKey ?? '';
+if (apiKey && !/^AIza[0-9A-Za-z_-]{35}$/.test(apiKey)) throw new Error('Not a Google API key');
+const projectNumber = String(config.projectNumber ?? '');
+if (!/^\d{6,20}$/.test(projectNumber)) throw new Error('projectNumber must be the Cloud project number');
+if (!apiKey) console.warn('warning: no API key; sharing links to public files and the file picker are off');
 
 // CodeMirror injects its styles as <style> elements; they carry this nonce so the CSP can
 // let them in while still refusing any other <style> element. It is not a secret (it is
@@ -29,13 +34,15 @@ const STYLE_NONCE = randomBytes(18).toString('base64');
 // no plugins, no <base>, no form posts, and innerHTML only through the DOMPurify policy.
 const CSP = [
   "default-src 'none'",
-  "script-src 'self' https://accounts.google.com/gsi/client",
+  // apis.google.com: the loader for Google's file picker (sharing), only fetched when needed.
+  "script-src 'self' https://accounts.google.com/gsi/client https://apis.google.com",
   `style-src 'self' 'nonce-${STYLE_NONCE}' https://accounts.google.com/gsi/style`,
   // Map tiles for GPX/KML come from OpenStreetMap's tile server, and only from there.
   "img-src 'self' data: https://tile.openstreetmap.org",
   "font-src 'self'",
   'connect-src https://www.googleapis.com https://accounts.google.com/gsi/',
-  'frame-src https://accounts.google.com/gsi/',
+  // docs.google.com: Google's file picker runs in an iframe from there.
+  'frame-src https://accounts.google.com/gsi/ https://docs.google.com',
   "manifest-src 'self'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -43,7 +50,9 @@ const CSP = [
   "require-trusted-types-for 'script'",
   // dompurify: sanitized HTML; goog#html: Google's sign-in library; default: cleans the
   // HTML strings Leaflet writes (safehtml.js); plainsight-xml: parsing GPX/KML as XML only.
-  "trusted-types dompurify goog#html default plainsight-xml",
+  // plainsight-script: loads exactly one script URL, the picker loader (picker.js); gapi#gapi:
+  // that loader's own policy for the picker scripts it fetches from apis.google.com.
+  "trusted-types dompurify goog#html default plainsight-xml plainsight-script gapi#gapi",
 ].join('; ');
 
 await rm(OUT, { recursive: true, force: true });
@@ -62,6 +71,8 @@ const result = await esbuild.build({
   define: {
     __PLAINSIGHT_CLIENT_ID__: JSON.stringify(clientId),
     __PLAINSIGHT_STYLE_NONCE__: JSON.stringify(STYLE_NONCE),
+    __PLAINSIGHT_API_KEY__: JSON.stringify(apiKey),
+    __PLAINSIGHT_PROJECT_NUMBER__: JSON.stringify(projectNumber),
   },
   legalComments: 'none',
   metafile: true,
@@ -82,6 +93,9 @@ const html = (await readFile('src/index.html', 'utf8'))
   .replace('%JS%', rel(mainJs));
 await writeFile(`${OUT}/index.html`, html);
 await copyFile('icons/icon.svg', `${OUT}/icon.svg`);
+// The privacy page is static: no scripts, its own stylesheet.
+await copyFile('src/privacy.html', `${OUT}/privacy.html`);
+await copyFile('src/privacy.css', `${OUT}/privacy.css`);
 // GitHub Pages: serve files as they are, no Jekyll processing.
 await writeFile(`${OUT}/.nojekyll`, '');
 

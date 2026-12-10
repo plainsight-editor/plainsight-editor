@@ -79,6 +79,21 @@ test('landing page: connect adds the Open with permission', T, async () => {
   await context.close();
 });
 
+test('the privacy page is linked from the start page and loads cleanly', T, async () => {
+  const { context, drive } = await fresh();
+  const page = await openPage(context, origin, drive);
+  await page.getByRole('link', { name: 'Privacy' }).click();
+  await page.getByRole('heading', { name: 'Privacy', level: 1 }).waitFor();
+  assert.match(await page.locator('main').innerText(), /Limited Use requirements/);
+  assert.match(await page.locator('main').innerText(), /tile\.openstreetmap\.org/);
+  assert.equal(await page.locator('script').count(), 0, 'no scripts on the privacy page');
+  // Its stylesheet applies (the page is visible without any script).
+  assert.equal(await page.locator('body').evaluate((b) => getComputedStyle(b).visibility), 'visible');
+  assert.notEqual(await page.locator('main').evaluate((m) => getComputedStyle(m).maxWidth), 'none');
+  clean(page);
+  await context.close();
+});
+
 test('open a UTF-8 file, edit, save in place', T, async () => {
   const id = 'fileUTF8AAAAAAA1';
   const { context, drive } = await fresh([{ id, name: 'notes.txt', bytes: 'Hello\nworld\n' }]);

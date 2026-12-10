@@ -3,8 +3,9 @@
 
 import './style.css';
 import {
-  CLIENT_ID, APP_NAME, LARGE_BYTES, SIMPLE_UPLOAD_MAX, maxBytes,
+  CLIENT_ID, APP_NAME, LARGE_BYTES, SIMPLE_UPLOAD_MAX, maxBytes, API_KEY,
 } from './config.js';
+import { pickFile, pickerAvailable } from './picker.js';
 import * as auth from './auth.js';
 import * as drive from './drive.js';
 import { decodeFile, encodeText, applyEol, ENCODINGS, encodingLabel, EncodeError } from './encoding.js';
@@ -50,6 +51,8 @@ const S = {
   known: {}, // {md5, rev} of the Drive version the editor is based on
   readOnly: false,
   forcedReadOnly: false,
+  public: false, // opened without signing in, as a file shared with "Anyone with the link"
+
   large: false, // over LARGE_BYTES: view-only until "Edit anyway", then saved only by hand
   largeUnlocked: false,
   savingBytes: 0,
@@ -83,7 +86,15 @@ const isId = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{10,200}$/.test(x);
 const isKey = (x) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(x);
 
 function parseRequest() {
-  const raw = new URLSearchParams(window.location.search).get('state');
+  const params = new URLSearchParams(window.location.search);
+  // A share link: ?file=<id>[&rk=<resource key>]. No user ID in it, unlike Drive's state.
+  const shared = params.get('file');
+  if (shared !== null) {
+    if (!isId(shared)) return { error: 'This Plainsight link is incomplete or damaged. Ask for the link again.' };
+    const rk = params.get('rk');
+    return { action: 'open', id: shared, user: undefined, resourceKey: isKey(rk) ? rk : undefined, more: 0, shared: true };
+  }
+  const raw = params.get('state');
   if (raw === null) return null;
   const broken = { error: "The link from Google Drive is incomplete or damaged. Open the file from Drive again." };
   let s;
@@ -225,33 +236,122 @@ function openError(e) {
   }
 }
 
+/** False (after saying why) for files Plainsight won't open: Google Docs, or too large. */
+function acceptable(meta) {
+  if (String(meta.mimeType).startsWith('application/vnd.google-apps.')) {
+    const link = driveLink(meta);
+    message('Not a text file', `"${meta.name}" is a Google Docs, Sheets or other Google file. Plainsight edits plain-text files such as .txt and .md.`,
+      link ? [{ label: 'Open in Google Drive', primary: true, href: link }] : []);
+    return false;
+  }
+  const limit = maxBytes();
+  if (Number(meta.size) > limit) {
+    message('File too large', [
+      `"${meta.name}" is ${mb(Number(meta.size))}. On this device Plainsight opens files up to ${limit / 1048576} MB, because the browser holds several copies of the file in memory.`,
+      limit < 250 * 1048576 ? 'On a computer the limit is 250 MB.' : null,
+    ]);
+    return false;
+  }
+  return true;
+}
+
+/** The file through the signed-in user's access; null if it isn't acceptable. */
+async function loadAuthorized() {
+  const meta = await withDrive((t) => drive.getMeta(t, S.id, S.keys));
+  if (!acceptable(meta)) return null;
+  const bytes = await withDrive((t) => drive.download(t, S.id, S.keys));
+  return { meta, bytes };
+}
+
+/** The file read anonymously with the API key: works for "Anyone with the link" files only. */
+async function loadPublic() {
+  const meta = await drive.getMetaPublic(API_KEY, S.id, S.keys);
+  if (!acceptable(meta)) return null;
+  const bytes = await drive.downloadPublic(API_KEY, S.id, S.keys);
+  return { meta, bytes };
+}
+
 async function openFile() {
-  let meta;
-  let bytes;
   try {
     await accessToken();
     message('Opening…', 'Loading the file from Google Drive.');
-    meta = await withDrive((t) => drive.getMeta(t, S.id, S.keys));
-    if (String(meta.mimeType).startsWith('application/vnd.google-apps.')) {
-      const link = driveLink(meta);
-      message('Not a text file', `"${meta.name}" is a Google Docs, Sheets or other Google file. Plainsight edits plain-text files such as .txt and .md.`,
-        link ? [{ label: 'Open in Google Drive', primary: true, href: link }] : []);
-      return;
-    }
-    const limit = maxBytes();
-    if (Number(meta.size) > limit) {
-      message('File too large', [
-        `"${meta.name}" is ${mb(Number(meta.size))}. On this device Plainsight opens files up to ${limit / 1048576} MB, because the browser holds several copies of the file in memory.`,
-        limit < 250 * 1048576 ? 'On a computer the limit is 250 MB.' : null,
-      ]);
-      return;
-    }
-    bytes = await withDrive((t) => drive.download(t, S.id, S.keys));
+    const loaded = await loadAuthorized();
+    if (loaded) showLoaded(loaded, { isPublic: false });
   } catch (e) {
-    openError(e);
-    return;
+    // A shared link to a file Plainsight hasn't been given yet: confirm it in Google's picker.
+    if (S.req?.shared && e instanceof drive.DriveError && e.status === 404 && pickerAvailable()) askToPick();
+    else openError(e);
   }
-  S.meta = meta;
+}
+
+/**
+ * A share link. Signed in already: open it normally if Plainsight may. Otherwise, a public
+ * file ("Anyone with the link") opens view-only without signing in. Otherwise sign in, and
+ * if Plainsight hasn't been given the file yet, the person confirms it in Google's picker.
+ */
+async function openShared() {
+  message('Opening…', 'Loading the shared file.');
+  if (auth.tokenFor(S.user)) {
+    try {
+      const loaded = await loadAuthorized();
+      if (loaded) showLoaded(loaded, { isPublic: false });
+      return;
+    } catch (e) {
+      if (!(e instanceof drive.DriveError && e.status === 404)) {
+        openError(e);
+        return;
+      }
+    }
+  }
+  if (pickerAvailable()) {
+    try {
+      const loaded = await loadPublic();
+      if (loaded) showLoaded(loaded, { isPublic: true });
+      return;
+    } catch (e) {
+      // Not public (Google answers 403 or 404): carry on and sign in. Anything else is a real error.
+      if (!(e instanceof drive.DriveError) || e.transient) {
+        openError(e);
+        return;
+      }
+    }
+  }
+  await openFile();
+}
+
+/** Ask the person to confirm the shared file in Google's picker, then open it. */
+function askToPick() {
+  const pick = async () => {
+    let picked;
+    try {
+      const token = await accessToken();
+      picked = await pickFile({ fileId: S.id, token });
+    } catch (e) {
+      message("Google's file picker didn't open", e.message || String(e), [{ label: 'Try again', primary: true, run: pick }]);
+      return;
+    }
+    if (!picked) {
+      askToPick();
+      return;
+    }
+    S.id = picked;
+    await openFile();
+  };
+  message('Allow Plainsight to open this file', [
+    'Google asks you to confirm once that Plainsight may open this shared file: choose it in the window that opens next.',
+    'Plainsight gets access to this one file only.',
+    "If the file isn't shared with your Google account, it won't appear there; ask its owner to share it with you.",
+  ], [
+    { label: 'Choose the file', primary: true, run: pick },
+    { label: 'Use another Google account', run: switchAccount },
+  ]);
+}
+
+/** Show a downloaded file (KMZ on the map, text in the editor). */
+function showLoaded({ meta, bytes }, { isPublic }) {
+  S.public = isPublic;
+  // Without signing in nothing can be changed, whatever the file's own sharing allows.
+  S.meta = isPublic ? { ...meta, capabilities: { ...(meta.capabilities || {}), canEdit: false, canRename: false } } : meta;
   S.bytes = bytes;
   S.known = { md5: meta.md5Checksum, rev: meta.headRevisionId };
   S.large = bytes.length > LARGE_BYTES;
@@ -302,6 +402,11 @@ function present(decoded, { forceReadOnly = false } = {}) {
     setBanner('readonly', { kind: 'warn', text: `This file isn't valid ${encodingLabel(decoded.encoding)}, so it's view-only to avoid damaging it. If the text looks wrong, pick another encoding under ⋯ → Reopen as.` });
   } else if (forceReadOnly) {
     setBanner('readonly', { kind: 'warn', text: 'Shown as text, view only.' });
+  } else if (S.public) {
+    setBanner('readonly', {
+      text: 'Shared publicly, so it opened without signing in: view only.',
+      actions: [{ label: 'Sign in to edit', run: openFile }],
+    });
   } else if (!S.meta.capabilities?.canEdit) {
     setBanner('readonly', { text: "View only: you don't have permission to edit this file." });
   }
@@ -508,6 +613,40 @@ function showConflict() {
       { label: "Load Drive's version", run: reloadFromDrive },
       { label: 'Copy my text', run: copyText },
     ],
+  });
+}
+
+function shareUrl() {
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('file', S.id);
+  if (S.keys[S.id]) url.searchParams.set('rk', S.keys[S.id]);
+  return url.href;
+}
+
+/** Copy (or, on a phone, share) a link to this file. Drive's own sharing decides who gets in. */
+async function shareLink() {
+  const url = shareUrl();
+  if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
+    try {
+      await navigator.share({ title: S.meta.name, url });
+      return;
+    } catch (e) {
+      if (e?.name === 'AbortError') return;
+    }
+  }
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(url);
+    copied = true;
+  } catch {
+    // Clipboard blocked: the link is in the banner to copy by hand.
+  }
+  const link = driveLink(S.meta);
+  setBanner('share', {
+    text: `${copied ? 'Link copied' : 'Share link'}: ${url} — anyone who can open this file in Google Drive can open it in Plainsight with this link. To let anyone with the link view it without signing in, share the file in Drive as "Anyone with the link".`,
+    actions: link ? [{ label: 'Sharing in Google Drive', href: link }] : [],
   });
 }
 
@@ -737,6 +876,10 @@ function wireHeader() {
     prefs.set('wrap', e.target.checked);
     editor.setWrap(e.target.checked);
   });
+  $('#share-link').addEventListener('click', () => {
+    closeMenu();
+    shareLink();
+  });
   $('#switch-account').addEventListener('click', () => {
     closeMenu();
     switchAccount();
@@ -803,7 +946,8 @@ function main() {
   if (req.action === 'open') {
     S.id = req.id;
     S.keys = req.resourceKey ? { [req.id]: req.resourceKey } : {};
-    openFile();
+    if (req.shared) openShared();
+    else openFile();
   } else {
     createFile();
   }

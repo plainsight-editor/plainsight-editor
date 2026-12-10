@@ -18,13 +18,14 @@ import { chromium } from 'playwright';
 const APP = path.resolve(import.meta.dirname, '../..');
 const OUT = path.join(APP, 'dist-test');
 export const CLIENT_ID = '1234567890-testclient.apps.googleusercontent.com';
+export const API_KEY = 'AIzaTESTkeyTESTkeyTESTkeyTESTkeyTESTkey';
 // GitHub Pages serves the project site under the repo name; the tests do the same.
 export const BASE = '/plainsight-editor/';
 
 export function build() {
   execFileSync(process.execPath, ['build.mjs'], {
     cwd: APP,
-    env: { ...process.env, PLAINSIGHT_CLIENT_ID: CLIENT_ID, PLAINSIGHT_OUTDIR: 'dist-test' },
+    env: { ...process.env, PLAINSIGHT_CLIENT_ID: CLIENT_ID, PLAINSIGHT_API_KEY: API_KEY, PLAINSIGHT_OUTDIR: 'dist-test' },
     stdio: 'inherit',
   });
 }
@@ -93,6 +94,41 @@ const FAKE_GIS = `(() => {
   } } };
 })();`;
 
+// Google's file picker, faked: gapi.load('picker') and a PickerBuilder whose dialog "picks" the
+// file it was asked to show at once (window.__pickerMode = 'cancel' closes it instead), after
+// telling FakeDrive that Plainsight now has access to that file, as the real picker does.
+const FAKE_GAPI = `(() => {
+  window.gapi = { load(name, opts) { setTimeout(() => (typeof opts === 'function' ? opts : opts.callback)(), 10); } };
+  window.google = window.google || {};
+  class DocsView { constructor() {} setFileIds(ids) { this.ids = ids; return this; } setMode() { return this; } }
+  class PickerBuilder {
+    constructor() { this.o = {}; }
+    setAppId(v) { this.o.appId = v; return this; }
+    setDeveloperKey(v) { this.o.key = v; return this; }
+    setOAuthToken(v) { this.o.token = v; return this; }
+    addView(v) { this.o.view = v; return this; }
+    setTitle() { return this; }
+    setCallback(cb) { this.o.cb = cb; return this; }
+    build() {
+      const o = this.o;
+      return { setVisible() {
+        (window.__pickerLog = window.__pickerLog || []).push({ appId: o.appId, key: o.key, ids: o.view.ids, token: o.token });
+        setTimeout(async () => {
+          if (window.__pickerMode === 'cancel') { o.cb({ action: 'cancel' }); return; }
+          await window.__grantFile(o.view.ids);
+          o.cb({ action: 'picked', docs: [{ id: o.view.ids }] });
+        }, 20);
+      } };
+    }
+  }
+  window.google.picker = {
+    DocsView, PickerBuilder,
+    ViewId: { DOCS: 'all' }, DocsViewMode: { LIST: 'list' },
+    Action: { PICKED: 'picked', CANCEL: 'cancel' },
+    Response: { ACTION: 'action', DOCUMENTS: 'docs' }, Document: { ID: 'id' },
+  };
+})();`;
+
 const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
 const CORS = {
   'access-control-allow-origin': '*',
@@ -113,9 +149,14 @@ export class FakeDrive {
     this.sessions = new Map();
   }
 
-  /** `size`: report this size instead of the real one (to test limits without the bytes). */
-  add({ id, name, mimeType = 'text/plain', bytes, canEdit = true, parents = ['root'], size }) {
-    const file = { id, name, mimeType, bytes: Buffer.from(bytes), canEdit, parents, rev: 1, size };
+  /**
+   * `size`: report this size instead of the real one (to test limits without the bytes).
+   * `granted: false`: Plainsight hasn't been given this file yet (drive.file), so signed-in
+   * requests get 404 until the picker grants it. `public`: shared as "Anyone with the link",
+   * so requests with only the API key work.
+   */
+  add({ id, name, mimeType = 'text/plain', bytes, canEdit = true, parents = ['root'], size, granted = true, public: isPublic = false }) {
+    const file = { id, name, mimeType, bytes: Buffer.from(bytes), canEdit, parents, rev: 1, size, granted, public: isPublic };
     this.files.set(id, file);
     return file;
   }
@@ -147,6 +188,11 @@ export class FakeDrive {
       && ((c.method === 'PATCH' && c.query.uploadType === 'media') || c.method === 'PUT'));
   }
 
+  grant(id) {
+    const f = this.files.get(id);
+    if (f) f.granted = true;
+  }
+
   async handle(route) {
     const req = route.request();
     const method = req.method();
@@ -156,6 +202,14 @@ export class FakeDrive {
     const json = (status, body) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
     this.calls.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), auth, keys: req.headers()['x-goog-drive-resource-keys'] });
 
+    // Anonymous reads with the API key: public files only.
+    if (!auth && url.searchParams.get('key') === API_KEY && method === 'GET') {
+      const m = /^\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
+      const f = m && this.files.get(m[1]);
+      if (!f || !f.public) return json(404, { error: { code: 404, message: `File not found: ${m?.[1]}.`, errors: [{ reason: 'notFound' }] } });
+      if (url.searchParams.get('alt') === 'media') return route.fulfill({ status: 200, headers: { ...CORS, 'content-type': f.mimeType }, body: f.bytes });
+      return json(200, { ...this.meta(f), capabilities: { canEdit: false, canRename: false } });
+    }
     if (!auth.startsWith('Bearer tok-') || this.revoked.has(auth.slice(7))) {
       return json(401, { error: { code: 401, message: 'Request had invalid authentication credentials.', errors: [{ reason: 'authError' }] } });
     }
@@ -165,7 +219,11 @@ export class FakeDrive {
       return json(status, { error: { code: status, message, errors: [{ reason: 'backendError' }] } });
     }
 
-    let m = /^\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
+    let m = /^\/(?:upload\/)?drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
+    if (m && this.files.get(m[1]) && !this.files.get(m[1]).granted) {
+      return json(404, { error: { code: 404, message: `File not found: ${m[1]}.`, errors: [{ reason: 'notFound' }] } });
+    }
+    m = /^\/drive\/v3\/files\/([\w-]+)$/.exec(url.pathname);
     if (m) {
       const f = this.files.get(m[1]);
       if (!f) return json(404, { error: { code: 404, message: `File not found: ${m[1]}.`, errors: [{ reason: 'notFound' }] } });
@@ -230,7 +288,7 @@ const TILE_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0
  * `tiles`: 'ok' serves map tiles, 'fail' makes OpenStreetMap unreachable. Tile requests
  * (with their Referer) are recorded in page.tileRequests; page.tiles switches the mode later.
  */
-export async function openPage(context, origin, drive, { state, gisMode, tiles = 'ok' } = {}) {
+export async function openPage(context, origin, drive, { state, gisMode, tiles = 'ok', query = '', realPicker = false } = {}) {
   const page = await context.newPage();
   page.cspViolations = [];
   page.errors = [];
@@ -250,10 +308,12 @@ export async function openPage(context, origin, drive, { state, gisMode, tiles =
   page.on('pageerror', (e) => page.errors.push(String(e)));
   page.on('console', (m) => { if (m.type() === 'error') page.errors.push(m.text()); });
   page.on('dialog', (d) => { page.dialogs.push(d.message()); d.dismiss(); });
+  await page.exposeFunction('__grantFile', (id) => drive.grant(id));
   await page.route('https://accounts.google.com/gsi/client', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: FAKE_GIS }));
+  if (!realPicker) await page.route('https://apis.google.com/js/api.js', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: FAKE_GAPI }));
   await page.route('https://www.googleapis.com/**', (r) => drive.handle(r));
-  const query = state ? `?state=${encodeURIComponent(JSON.stringify(state))}` : '';
-  await page.goto(`${origin}${BASE}${query}`);
+  const search = state ? `?state=${encodeURIComponent(JSON.stringify(state))}` : query;
+  await page.goto(`${origin}${BASE}${search}`);
   return page;
 }
 
